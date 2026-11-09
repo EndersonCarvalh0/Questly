@@ -17,6 +17,7 @@ from src.llm import (
 )
 from src.pipeline import gerar_simulado
 from src.providers import PROVEDORES, ids_modelos, lista_provedores, rotulo_modelo
+from src.prompts import prompt_v1, prompt_v2
 
 st.set_page_config(page_title="QuestIA", page_icon="📄", layout="wide")
 
@@ -600,6 +601,22 @@ def aba_simulado():
 
 
 def aba_como_funcionou():
+    st.subheader("Prompts iniciais")
+    st.caption(
+        "A versão v2 é usada por padrão. O marcador abaixo representa os trechos "
+        "recuperados do PDF; em uma nova tentativa, o QuestIA também envia o motivo "
+        "da rejeição e, na v2, os enunciados já gerados para evitar repetição."
+    )
+    contexto_exemplo = "[TRECHOS RECUPERADOS DO PDF]"
+    for rotulo, montar in (("v2 — padrão", prompt_v2), ("v1", prompt_v1)):
+        mensagens = montar(contexto_exemplo)
+        st.markdown(f"**Prompt {rotulo}**")
+        st.code(
+            f"SYSTEM:\n{mensagens[0]['content']}\n\n"
+            f"USER:\n{mensagens[1]['content']}",
+            language="text",
+        )
+
     if st.session_state.get("modelo_usado"):
         st.caption(resumo_geracao())
     filtro = st.session_state.get("paginas_filtro")
