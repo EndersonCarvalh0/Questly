@@ -1,5 +1,7 @@
 # QuestIA
 
+O app também oferece uma aba **Assistente** para conversar com o PDF, pedir questões, resumos, flashcards ou planos de estudo. O histórico do assistente é temporário e permanece apenas durante a sessão atual.
+
 Gerador e avaliador de questões de múltipla escolha a partir de um PDF de aula. O app extrai o texto, recupera os trechos mais relevantes com RAG e usa um LLM para criar um simulado com gabarito, justificativa, evidência e página de origem.
 
 O foco é a rastreabilidade: cada questão deve estar sustentada por um trecho real do material e indicar a página correta. A documentação completa está em `docs/PROJETO.md`.
@@ -16,6 +18,7 @@ O foco é a rastreabilidade: cada questão deve estar sustentada por um trecho r
 8. Mostra o simulado, corrige as respostas e exporta em JSON ou Markdown.
 9. Permite interromper a geração após a questão atual e mostra o tempo do pipeline na aba **Como funcionou**.
 10. Mostra na aba **Como funcionou** os testes executados em cada tentativa, com título e status detalhado.
+11. Permite conversar com o material e encaminha pedidos para ações limitadas, usando padrões de explicação configurados em `config/estilos_explicacao.json`.
 
 ### Detalhes da geração
 
@@ -111,7 +114,8 @@ Copie `.env.example` para `.env` e preencha a chave da NVIDIA:
 ```ini
 LLM_BASE_URL=https://integrate.api.nvidia.com/v1
 LLM_API_KEY=nvapi-...
-LLM_MODEL=nvidia/nemotron-3-ultra-550b-a55b
+LLM_PROVIDER=nvidia
+LLM_MODEL=nvidia/nemotron-3.5-bolt-e4b
 ```
 
 O `.env` está no `.gitignore` e nunca deve ser commitado. As chaves ficam apenas em variáveis de ambiente ou no `.env` local, e nenhuma chave é exibida na interface.
@@ -130,7 +134,7 @@ Variáveis opcionais:
 
 ## Provedores
 
-- **NVIDIA NIM:** provedor principal da demo. É uma API gratuita, sem cartão, compatível com OpenAI. Modelo padrão: `nvidia/nemotron-3-ultra-550b-a55b`. Outros modelos catalogados: `nvidia/nemotron-3.5-lightning-30b-a3b`, `stepfun-ai/step-5-preview`, `openai/gpt-oss-20b`, `z-ai/glm-5.3`, `z-ai/glm-5.3-flash` e `deepseek-ai/deepseek-v4.1-flash`. A disponibilidade varia por conta; o app tem um botão para carregar o catálogo completo da API ou voltar aos modelos conhecidos.
+- **NVIDIA NIM:** provedor principal recomendado para a demo. Modelo padrão: `nvidia/nemotron-3.5-bolt-e4b`, escolhido pela equipe por qualidade e velocidade nas tarefas do QuestIA. O app mantém outros modelos e provedores selecionáveis para comparação. A disponibilidade varia por conta; o app tem um botão para carregar o catálogo completo da API ou voltar aos modelos conhecidos.
 - **Ollama local:** opcional. O app esconde a opção quando o servidor não responde em `http://localhost:11434` (exceto se `LLM_PROVIDER=ollama` estiver fixado, para mostrar o erro). A demo não depende dele. Modelos catalogados: `qwen2.5:3b`, `qwen2.5:7b` e `llama3.2:3b`.
 - **OpenRouter, Groq e Gemini:** experimentais. Ficam separados e rotulados na interface. Não são o caminho principal da apresentação e não há fallback automático para modelos pagos.
 
@@ -143,6 +147,10 @@ Variáveis opcionais:
 Tratamento de erros: 401, 403 e 404 são fatais e explicados ao usuário. Se um provedor retornar 429, a geração para e mostra o erro com orientação para aguardar ou trocar de provedor ou modelo. Não há fallback para plano pago.
 
 ## Executar
+
+Na aba **Simulado**, envie um PDF. Na aba **Assistente**, escreva pedidos em linguagem natural para consultar o material, gerar questões, resumos, flashcards ou planos de estudo.
+
+Pedidos amplos como “do que se trata este arquivo?” geram uma visão geral baseada em trechos distribuídos pelo PDF, com referências às páginas.
 
 ```powershell
 .\.venv\Scripts\python.exe -m streamlit run app.py
@@ -227,6 +235,10 @@ src/chunking.py        tokenização e chunks
 src/embeddings.py      embeddings e similaridade
 src/retrieval.py       índice e top-k
 src/prompts.py         prompts v1 e v2
+src/agent.py           roteamento das ações do assistente
+src/memory.py          memória temporária da conversa
+src/schemas_agent.py   validação da intenção e do plano de estudo
+config/estilos_explicacao.json estilos e catálogo de ações
 src/llm.py             clientes e chamadas aos provedores
 src/geracao.py         geração, retry e validação
 src/validate.py        checagens determinísticas
@@ -238,6 +250,9 @@ docs/                  documentação completa e roteiro da apresentação
 ```
 
 ## Limitações
+
+- A memória do assistente é temporária; conversas e preferências não são salvas após o fim da sessão.
+- O assistente não envia e-mails; os planos e atividades podem ser copiados da interface.
 
 - PDFs digitalizados (imagem) não funcionam; é preciso texto selecionável.
 - A parada é cooperativa: não interrompe a chamada HTTP em andamento.

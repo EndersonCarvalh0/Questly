@@ -1,0 +1,25 @@
+{
+  "versao": 1,
+  "estilos": {
+    "simples": {
+      "nome": "Simples",
+      "instrucao": "Use linguagem direta e acessível, sem pressupor conhecimento prévio. Prefira frases completas e conectadas; use listas apenas quando ajudarem a organizar itens."
+    },
+    "passo_a_passo": {
+      "nome": "Passo a passo",
+      "instrucao": "Organize a explicação em etapas numeradas, mostrando como cada etapa leva à próxima."
+    },
+    "analogia": {
+      "nome": "Com analogia",
+      "instrucao": "Use uma analogia cotidiana para apresentar o conceito e depois explique onde a analogia deixa de se aplicar."
+    }
+  },
+  "acoes": {
+    "visao_geral": "Explicar do que trata o documento inteiro, seus temas principais e como eles se relacionam, usando trechos distribuídos pelo PDF.",
+    "pergunta": "Responder uma dúvida usando o material carregado e apresentar fontes.",
+    "questoes": "Gerar questões de múltipla escolha com gabarito e evidências.",
+    "resumo": "Criar um resumo baseado nos trechos recuperados do material.",
+    "flashcards": "Criar cartões de pergunta e resposta baseados no material.",
+    "plano_estudo": "Montar etapas de estudo usando os temas do material e a disponibilidade informada."
+  }
+}
