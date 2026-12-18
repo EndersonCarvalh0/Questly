@@ -47,8 +47,9 @@ def testar_pipeline_com_filtro() -> None:
         def buscar(self, consulta, top_k=3):
             return [Trecho(c, 0.9) for c in self.chunks[:top_k]]
 
-        def mais_central(self):
-            return [Trecho(c, 0.9) for c in self.chunks]
+        def mais_central(self, top_k=None):
+            trechos = [Trecho(c, 0.9) for c in self.chunks]
+            return trechos if top_k is None else trechos[:top_k]
 
     def gerar_falso(*args, **kwargs):
         return SimpleNamespace(

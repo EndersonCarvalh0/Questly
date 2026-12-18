@@ -20,19 +20,31 @@ class Indice:
         self.matriz = gerar_embeddings(model, [c.texto for c in chunks])
 
     def buscar(self, consulta: str, top_k: int = 3) -> list[Trecho]:
+        if not self.chunks or top_k <= 0:
+            return []
         vetor = gerar_embedding_consulta(self.model, consulta)
         scores = similaridade_cosseno(self.matriz, vetor)
-        ordem = np.argsort(-scores)[:top_k]
+        ordem = _indices_top_k(scores, top_k)
         return [Trecho(chunk=self.chunks[i], score=float(scores[i])) for i in ordem]
 
-    def mais_central(self) -> list[Trecho]:
+    def mais_central(self, top_k: int | None = None) -> list[Trecho]:
         """Fallback sem tema: usa a média dos vetores como consulta."""
-        if not self.chunks:
+        if not self.chunks or top_k == 0 or (top_k is not None and top_k < 0):
             return []
         centro = self.matriz.mean(axis=0)
         norma = np.linalg.norm(centro)
         if norma > 0:
             centro = centro / norma
         scores = similaridade_cosseno(self.matriz, centro.astype(np.float32))
-        ordem = np.argsort(-scores)
+        ordem = _indices_top_k(scores, top_k)
         return [Trecho(chunk=self.chunks[i], score=float(scores[i])) for i in ordem]
+
+
+def _indices_top_k(scores: np.ndarray, top_k: int | None) -> np.ndarray:
+    total = len(scores)
+    if total == 0 or top_k == 0 or (top_k is not None and top_k < 0):
+        return np.empty(0, dtype=np.intp)
+    if top_k is None or top_k >= total:
+        return np.argsort(-scores)
+    candidatos = np.argpartition(scores, total - top_k)[total - top_k :]
+    return candidatos[np.argsort(-scores[candidatos])]

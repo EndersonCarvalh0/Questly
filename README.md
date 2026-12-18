@@ -194,6 +194,8 @@ Testes locais (não usam API):
 .\.venv\Scripts\python.exe dev\test_geracao.py
 .\.venv\Scripts\python.exe dev\test_cancelamento.py
 .\.venv\Scripts\python.exe dev\test_app.py
+.\.venv\Scripts\python.exe dev\test_agent.py
+.\.venv\Scripts\python.exe dev\test_performance.py
 ```
 
 Testes de integração com provedores:

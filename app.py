@@ -357,7 +357,7 @@ def render_questoes():
     exportar_simulado()
 
 
-def _finalizar_geracao(sim):
+def _finalizar_geracao(sim, pdf_id=None):
     st.session_state.questoes = sim.questoes
     st.session_state.trechos = sim.trechos
     st.session_state.avisos = sim.avisos
@@ -375,6 +375,14 @@ def _finalizar_geracao(sim):
         linha for linha in sim.logs if ": ok" not in linha
     ]
     st.session_state.checagens = sim.checagens
+    if (
+        sim.indice is not None
+        and sim.paginas_filtro is None
+        and (pdf_id is None or pdf_id == st.session_state.pdf_id)
+    ):
+        st.session_state.chat_index = sim.indice
+        st.session_state.chat_index_pdf_id = st.session_state.pdf_id
+        st.session_state.chat_index_avisos = sim.avisos
     st.session_state.geracao_id += 1
     st.session_state.geracao = None
 
@@ -395,6 +403,8 @@ def _worker_geracao(
     provedor,
     pagina_inicio=None,
     pagina_fim=None,
+    indice_precalculado=None,
+    avisos_precalculados=None,
 ):
     fila = job["fila"]
     cancelar = job["cancelar"]
@@ -411,8 +421,10 @@ def _worker_geracao(
             progresso=lambda i, total: fila.put(("progresso", i, total)),
             etapa=lambda mensagem: fila.put(("etapa", mensagem)),
             cancelar=cancelar,
+            indice_precalculado=indice_precalculado,
+            avisos_precalculados=avisos_precalculados,
         )
-        fila.put(("ok", sim))
+        fila.put(("ok", sim, job.get("pdf_id")))
     except Exception as e:
         fila.put(("erro", str(e), time.perf_counter() - inicio))
 
@@ -435,7 +447,8 @@ def _painel_geracao():
         elif tipo == "progresso":
             job["progresso"] = (evento[1] + 1) / evento[2]
         elif tipo == "ok":
-            _finalizar_geracao(evento[1])
+            pdf_id = evento[2] if len(evento) > 2 else None
+            _finalizar_geracao(evento[1], pdf_id)
             st.rerun(scope="app")
             return
         elif tipo == "erro":
@@ -575,8 +588,17 @@ def aba_simulado():
 
     if gerar and arquivo is not None:
         limpar_geracao()
+        indice_precalculado = None
+        avisos_precalculados = None
+        if (
+            not filtro_ativo
+            and st.session_state.get("chat_index_pdf_id") == st.session_state.pdf_id
+        ):
+            indice_precalculado = st.session_state.get("chat_index")
+            avisos_precalculados = st.session_state.get("chat_index_avisos", [])
         job = {
             "id": time.time_ns(),
+            "pdf_id": st.session_state.pdf_id,
             "fila": queue.Queue(),
             "cancelar": threading.Event(),
             "parando": False,
@@ -595,6 +617,8 @@ def aba_simulado():
                 provedor,
                 pagina_inicio if filtro_ativo else None,
                 pagina_fim if filtro_ativo else None,
+                indice_precalculado,
+                avisos_precalculados,
             ),
             daemon=True,
         ).start()
@@ -835,22 +859,37 @@ def aba_assistente():
             font-size: .88rem;
             margin: 0;
         }
-        div[data-testid="stChatMessage"] {
-            border: 1px solid color-mix(in srgb, var(--text-color) 12%, transparent);
-            border-radius: 1.1rem;
-            padding: .85rem 1rem;
-            margin: .65rem 0;
-            background: var(--secondary-background-color);
+        div[class*="st-key-chat_user_"] {
+            width: 82%;
+            margin: .7rem 0 .7rem auto;
+            padding: .5rem 1rem .8rem;
+            border: 1px solid color-mix(in srgb, #25d366 55%, var(--secondary-background-color));
+            border-radius: 1.1rem .35rem 1.1rem 1.1rem;
+            background: color-mix(in srgb, #25d366 25%, var(--secondary-background-color));
+            color: var(--text-color);
         }
-        div[data-testid="stChatMessage"][data-message-author="user"] {
-            margin-left: 10%;
-            border-color: color-mix(in srgb, var(--primary-color) 34%, transparent);
-            background: color-mix(in srgb, var(--primary-color) 9%, var(--secondary-background-color));
+        div[class*="st-key-chat_assistant_"] {
+            width: 88%;
+            margin: .7rem auto .7rem 0;
+            padding: .5rem 1rem .8rem;
+            border: 1px solid color-mix(in srgb, #4b91e2 48%, var(--secondary-background-color));
+            border-radius: .35rem 1.1rem 1.1rem 1.1rem;
+            background: color-mix(in srgb, #4b91e2 17%, var(--secondary-background-color));
+            color: var(--text-color);
         }
-        div[data-testid="stChatMessage"][data-message-author="assistant"] {
-            margin-right: 8%;
+        .questia-chat-author {
+            margin: 0 0 .35rem;
+            font-size: .78rem;
+            font-weight: 700;
         }
-        div[data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] p {
+        .questia-chat-author-user {
+            color: color-mix(in srgb, #087e65 78%, var(--text-color));
+        }
+        .questia-chat-author-assistant {
+            color: color-mix(in srgb, #2563a8 78%, var(--text-color));
+        }
+        div[class*="st-key-chat_user_"] [data-testid="stMarkdownContainer"] p,
+        div[class*="st-key-chat_assistant_"] [data-testid="stMarkdownContainer"] p {
             line-height: 1.62;
         }
         div[data-testid="stChatInput"] {
@@ -859,8 +898,9 @@ def aba_assistente():
             box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 9%, transparent);
         }
         @media (max-width: 640px) {
-            div[data-testid="stChatMessage"][data-message-author="user"],
-            div[data-testid="stChatMessage"][data-message-author="assistant"] {
+            div[class*="st-key-chat_user_"],
+            div[class*="st-key-chat_assistant_"] {
+                width: 100%;
                 margin-left: 0;
                 margin-right: 0;
             }
@@ -950,10 +990,17 @@ def aba_assistente():
         if col_c.button("Crie questões", key="sugestao_questoes", use_container_width=True):
             pedido_sugerido = "Crie 3 questões sobre os assuntos principais do PDF."
 
-    for mensagem in st.session_state.chat_messages:
-        avatar = "🎓" if mensagem["role"] == "user" else "📘"
-        with st.chat_message(mensagem["role"], avatar=avatar):
-            st.caption("Você" if mensagem["role"] == "user" else "QuestIA · assistente")
+    for indice_mensagem, mensagem in enumerate(st.session_state.chat_messages):
+        eh_usuario = mensagem["role"] == "user"
+        papel = "user" if eh_usuario else "assistant"
+        autor = "Você" if eh_usuario else "QuestIA · assistente"
+        autor_classe = "user" if eh_usuario else "assistant"
+        with st.container(key=f"chat_{papel}_{indice_mensagem}"):
+            st.markdown(
+                f"<div class='questia-chat-author questia-chat-author-{autor_classe}'>"
+                f"{'🎓' if eh_usuario else '📘'} &nbsp; {autor}</div>",
+                unsafe_allow_html=True,
+            )
             if mensagem.get("erro"):
                 st.error(mensagem["content"])
             else:

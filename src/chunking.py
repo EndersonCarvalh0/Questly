@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from threading import Lock
 
 from sentence_transformers import SentenceTransformer
 
@@ -7,11 +8,14 @@ PREFIXO_PASSAGE = "passage: "
 PREFIXO_QUERY = "query: "
 
 _re_cache: dict[str, SentenceTransformer] = {}
+_model_lock = Lock()
 
 
 def get_model(nome: str = MODELO_PADRAO) -> SentenceTransformer:
     if nome not in _re_cache:
-        _re_cache[nome] = SentenceTransformer(nome)
+        with _model_lock:
+            if nome not in _re_cache:
+                _re_cache[nome] = SentenceTransformer(nome)
     return _re_cache[nome]
 
 
