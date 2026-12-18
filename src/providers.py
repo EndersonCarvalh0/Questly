@@ -30,6 +30,11 @@ PROVEDORES: dict[str, Provedor] = {
         env_key="LLM_API_KEY",
         env_modelo="LLM_MODEL",
         modelos=(
+            Modelo(
+                "nvidia/nemotron-3.5-bolt-e4b",
+                "Nemotron 3.5 Bolt E4B",
+                "conversa rápida e uso como agente",
+            ),
             Modelo("nvidia/nemotron-3-ultra-550b-a55b", "Nemotron 3 Ultra", "mais forte"),
             Modelo("openai/gpt-oss-20b", "GPT-OSS 20B", "rápido e bom em JSON"),
             Modelo("z-ai/glm-5.3", "GLM 5.3", "raciocínio"),
@@ -42,7 +47,7 @@ PROVEDORES: dict[str, Provedor] = {
             Modelo("deepseek-ai/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "rápido"),
             Modelo("stepfun-ai/step-5-preview", "Step 5", "preview"),
         ),
-        melhor_para="principal — API gratuita, catálogo amplo",
+        melhor_para="recomendado para a demo — Nemotron Bolt como padrão",
         limite="rate limit por conta; catálogo nem sempre liberado",
     ),
     "ollama": Provedor(

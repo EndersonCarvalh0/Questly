@@ -49,9 +49,41 @@ def testar_render_inicial() -> None:
     at = _app()
     at.run(timeout=60)
     assert not at.exception, at.exception
-    assert len(at.tabs) == 3
+    assert len(at.tabs) == 4
     assert at.title
     print("[OK] app inicial renderizado")
+
+
+def testar_render_chat_com_autores_e_fontes() -> None:
+    pdf = RAIZ / "eval" / "pdfs" / "Aula01_ConceitosBasicos.pdf"
+    at = _app()
+    at.run(timeout=60)
+    at.file_uploader[0].set_value(
+        (pdf.name, pdf.read_bytes(), "application/pdf")
+    )
+    at.run(timeout=60)
+    at.session_state["chat_messages"] = [
+        {"role": "user", "content": "Do que trata o PDF?"},
+        {
+            "role": "assistant",
+            "content": "O material apresenta conceitos de teste de software.",
+            "acao": "visao_geral",
+            "fontes": [
+                {
+                    "pagina": "p. 1",
+                    "texto": "Teste de software",
+                    "score": None,
+                }
+            ],
+        },
+    ]
+    at.run(timeout=60)
+    assert not at.exception, at.exception
+    markdown = [item.value for item in at.markdown]
+    assert any("Você" in texto for texto in markdown)
+    assert any("QuestIA" in texto for texto in markdown)
+    assert any(exp.label == "Fontes consultadas" for exp in at.expander)
+    print("[OK] chat renderiza autores, balões e fontes")
 
 
 def testar_finalizacao_via_fila() -> None:
@@ -73,9 +105,18 @@ def testar_finalizacao_via_fila() -> None:
             Checagem(1, 1, "Página da evidência", "corrigida", "de 2 para 1"),
         ],
     )
+    sim.indice = object()
     job = _job()
-    job["fila"].put(("ok", sim))
     at = _app()
+    at.run(timeout=60)
+    pdf = RAIZ / "eval" / "pdfs" / "Aula01_ConceitosBasicos.pdf"
+    at.file_uploader[0].set_value(
+        (pdf.name, pdf.read_bytes(), "application/pdf")
+    )
+    at.run(timeout=60)
+    pdf_id = at.session_state["pdf_id"]
+    job["pdf_id"] = pdf_id
+    job["fila"].put(("ok", sim, pdf_id))
     at.session_state["geracao"] = job
     at.run(timeout=60)
     assert not at.exception, at.exception
@@ -83,6 +124,8 @@ def testar_finalizacao_via_fila() -> None:
     assert at.session_state["duracao"] == 1.23
     assert at.session_state["cancelado"] is True
     assert len(at.session_state["checagens"]) == 5
+    assert at.session_state["chat_index"] is sim.indice
+    assert at.session_state["chat_index_pdf_id"] == pdf_id
     assert "Testes executados" in [s.value for s in at.subheader]
     print("[OK] fila, fragmento e finalização")
 
@@ -158,6 +201,7 @@ def testar_filtro_de_paginas_na_ui() -> None:
 
 def main() -> None:
     testar_render_inicial()
+    testar_render_chat_com_autores_e_fontes()
     testar_finalizacao_via_fila()
     testar_botao_parar()
     testar_toggle_catalogo()

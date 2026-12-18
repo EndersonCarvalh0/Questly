@@ -25,6 +25,7 @@ class Simulado:
     cancelado: bool = False
     duracao: float = 0.0
     checagens: list[Checagem] = field(default_factory=list)
+    indice: Indice | None = None
 
     @property
     def n_chunks(self) -> int:
@@ -62,6 +63,8 @@ def gerar_simulado(
     pagina_inicio: int | None = None,
     pagina_fim: int | None = None,
     cancelar: Event | None = None,
+    indice_precalculado: Indice | None = None,
+    avisos_precalculados: list[str] | None = None,
 ) -> Simulado:
     """Executa o fluxo completo: PDF -> chunks -> embeddings -> RAG -> questões."""
     inicio = time.perf_counter()
@@ -82,25 +85,31 @@ def gerar_simulado(
             f"O PDF tem {total_paginas} páginas."
         )
 
-    _avisar(etapa, "Gerando embeddings e recuperando trechos...")
-    model = get_model(MODELO_PADRAO)
-    chunks, avisos = chunk_por_paginas(paginas, max_tokens, sobreposicao)
-    if not chunks:
-        raise ValueError("Nenhum texto aproveitável foi extraído do PDF.")
-
-    if filtro_ativo:
-        _avisar(etapa, f"Filtrando páginas {primeiro}-{ultimo}...")
-        chunks = filtrar_chunks_por_paginas(chunks, primeiro, ultimo)
+    reutiliza_indice = indice_precalculado is not None and not filtro_ativo
+    if reutiliza_indice:
+        _avisar(etapa, "Reutilizando chunks e embeddings do PDF...")
+        chunks = indice_precalculado.chunks
+        avisos = list(avisos_precalculados or [])
+        indice = indice_precalculado
+    else:
+        _avisar(etapa, "Gerando embeddings e recuperando trechos...")
+        model = get_model(MODELO_PADRAO)
+        chunks, avisos = chunk_por_paginas(paginas, max_tokens, sobreposicao)
         if not chunks:
-            raise ValueError(
-                f"Nenhum texto aproveitável nas páginas {primeiro}-{ultimo}."
-            )
+            raise ValueError("Nenhum texto aproveitavel foi extraido do PDF.")
 
-    indice = Indice(model, chunks)
+        if filtro_ativo:
+            _avisar(etapa, f"Filtrando paginas {primeiro}-{ultimo}...")
+            chunks = filtrar_chunks_por_paginas(chunks, primeiro, ultimo)
+            if not chunks:
+                raise ValueError(f"Nenhum texto aproveitavel nas paginas {primeiro}-{ultimo}.")
+
+        indice = Indice(model, chunks)
+
     if tema.strip():
         trechos = indice.buscar(tema, top_k=min(top_k, len(chunks)))
     else:
-        trechos = indice.mais_central()[: min(top_k, len(chunks))]
+        trechos = indice.mais_central(top_k=min(top_k, len(chunks)))
     if filtro_ativo:
         _avisar(
             etapa,
@@ -136,4 +145,5 @@ def gerar_simulado(
         cancelado=res.cancelado,
         duracao=time.perf_counter() - inicio,
         checagens=res.checagens,
+        indice=indice,
     )

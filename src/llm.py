@@ -3,6 +3,7 @@ import os
 import re
 import time
 import urllib.request
+from functools import lru_cache
 
 from dotenv import load_dotenv
 from openai import APIConnectionError, OpenAI
@@ -23,6 +24,19 @@ _EXCLUIR = (
     "reward", "code", "video-detector", "parse", "diffusion",
     "recurrentgemma", "starcoder", "riva-translate",
 )
+
+
+@lru_cache(maxsize=16)
+def _cliente_openai(
+    base_url: str, api_key: str | None, max_retries: int, timeout: int
+) -> OpenAI:
+    """Reuse HTTP clients so consecutive calls share keep-alive connections."""
+    return OpenAI(
+        base_url=base_url,
+        api_key=api_key,
+        max_retries=max_retries,
+        timeout=timeout,
+    )
 
 
 def _provedor_efetivo(provedor: str | None = None) -> str | None:
@@ -70,17 +84,14 @@ def _client_legado(provedor: str | None = None) -> OpenAI:
                 "LLM_API_KEY não configurada e o Ollama não está disponível. "
                 "Configure a chave da NVIDIA no .env ou escolha outro provedor."
             )
-        return OpenAI(
-            base_url=os.getenv("OLLAMA_BASE_URL", OLLAMA_URL),
-            api_key="ollama",
-            max_retries=2,
-            timeout=300,
+        return _cliente_openai(
+            os.getenv("OLLAMA_BASE_URL", OLLAMA_URL), "ollama", 2, 300
         )
     if not base_url:
         raise RuntimeError(
             "Configure LLM_BASE_URL no arquivo .env."
         )
-    return OpenAI(base_url=base_url, api_key=api_key, max_retries=3, timeout=120)
+    return _cliente_openai(base_url, api_key, 3, 120)
 
 
 def _client_do_provedor(provedor: str) -> OpenAI:
@@ -93,18 +104,15 @@ def _client_do_provedor(provedor: str) -> OpenAI:
                 "O Ollama não está instalado/executando em http://localhost:11434. "
                 "Instale o Ollama ou escolha outro provedor."
             )
-        return OpenAI(
-            base_url=os.getenv("OLLAMA_BASE_URL", p.base_url),
-            api_key="ollama",
-            max_retries=2,
-            timeout=300,
+        return _cliente_openai(
+            os.getenv("OLLAMA_BASE_URL", p.base_url), "ollama", 2, 300
         )
     chave = os.getenv(p.env_key, "").strip()
     if not chave or chave.endswith("..."):
         raise RuntimeError(
             f"Configure {p.env_key} no arquivo .env para usar {p.nome}."
         )
-    return OpenAI(base_url=p.base_url, api_key=chave, max_retries=3, timeout=120)
+    return _cliente_openai(p.base_url, chave, 3, 120)
 
 
 def get_client(provedor: str | None = None) -> OpenAI:

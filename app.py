@@ -6,8 +6,10 @@ import time
 
 import streamlit as st
 
-from src.chunking import MODELO_PADRAO, contar_tokens, get_model
-from src.ingest import contar_paginas
+from src.agent import carregar_configuracao, processar_mensagem
+from src.chunking import MODELO_PADRAO, chunk_por_paginas, contar_tokens, get_model
+from src.ingest import contar_paginas, extrair_paginas, validar_texto
+from src.memory import adicionar_mensagem, limpar_memoria
 from src.llm import (
     get_client,
     get_modelo,
@@ -18,16 +20,17 @@ from src.llm import (
 from src.pipeline import gerar_simulado
 from src.providers import PROVEDORES, ids_modelos, lista_provedores, rotulo_modelo
 from src.prompts import prompt_v1, prompt_v2
+from src.retrieval import Indice
 
 st.set_page_config(page_title="QuestIA", page_icon="📄", layout="wide")
 
 # Modelos liberados para a conta da equipe (models.list() mostra o catálogo
 # inteiro, mas alguns dão 404). O usuário também pode carregar o catálogo.
 MODELOS_CONHECIDOS = [
+    "nvidia/nemotron-3.5-bolt-e4b",
     "nvidia/nemotron-3-ultra-550b-a55b",
     "nvidia/nemotron-3.5-lightning-30b-a3b",
     "stepfun-ai/step-5-preview",
-    "nvidia/nemotron-3.5-bolt-e4b",
     "mistralai/mistral-large-4-1t-a52b",
     "minimaxai/minimax-m3.1-flash",
 ]
@@ -37,6 +40,14 @@ STATUS_TESTE = {
     "falhou": "FALHOU",
     "corrigida": "CORRIGIDA",
     "nao_executado": "NÃO EXECUTADO",
+}
+ROTULOS_ACAO_CHAT = {
+    "pergunta": "Consulta ao material",
+    "visao_geral": "Visão geral do documento",
+    "questoes": "Questões",
+    "resumo": "Resumo",
+    "flashcards": "Flashcards",
+    "plano_estudo": "Plano de estudo",
 }
 
 
@@ -67,6 +78,11 @@ def init_state():
         "descartadas": 0,
         "falhas": [],
         "checagens": [],
+        "pdf_bytes": None,
+        "chat_index": None,
+        "chat_index_pdf_id": None,
+        "chat_messages": [],
+        "chat_estilo": "simples",
     }.items():
         st.session_state.setdefault(chave, valor)
 
@@ -126,6 +142,10 @@ def _preparar_pdf(arquivo) -> tuple[int, str | None]:
         st.session_state.pdf_assinatura = None
         st.session_state.pdf_total_paginas = 0
         st.session_state.pdf_erro = None
+        st.session_state.pdf_bytes = None
+        st.session_state.chat_index = None
+        st.session_state.chat_index_pdf_id = None
+        st.session_state.chat_messages = limpar_memoria()
         return 0, None
 
     assinatura = (
@@ -143,6 +163,10 @@ def _preparar_pdf(arquivo) -> tuple[int, str | None]:
     st.session_state.pdf_assinatura = assinatura
     try:
         dados = arquivo.getvalue()
+        st.session_state.pdf_bytes = dados
+        st.session_state.chat_index = None
+        st.session_state.chat_index_pdf_id = None
+        st.session_state.chat_messages = limpar_memoria()
         total = contar_paginas(dados)
         erro = None
     except Exception as e:
@@ -334,7 +358,7 @@ def render_questoes():
     exportar_simulado()
 
 
-def _finalizar_geracao(sim):
+def _finalizar_geracao(sim, pdf_id=None):
     st.session_state.questoes = sim.questoes
     st.session_state.trechos = sim.trechos
     st.session_state.avisos = sim.avisos
@@ -352,6 +376,14 @@ def _finalizar_geracao(sim):
         linha for linha in sim.logs if ": ok" not in linha
     ]
     st.session_state.checagens = sim.checagens
+    if (
+        sim.indice is not None
+        and sim.paginas_filtro is None
+        and (pdf_id is None or pdf_id == st.session_state.pdf_id)
+    ):
+        st.session_state.chat_index = sim.indice
+        st.session_state.chat_index_pdf_id = st.session_state.pdf_id
+        st.session_state.chat_index_avisos = sim.avisos
     st.session_state.geracao_id += 1
     st.session_state.geracao = None
 
@@ -372,6 +404,8 @@ def _worker_geracao(
     provedor,
     pagina_inicio=None,
     pagina_fim=None,
+    indice_precalculado=None,
+    avisos_precalculados=None,
 ):
     fila = job["fila"]
     cancelar = job["cancelar"]
@@ -388,8 +422,10 @@ def _worker_geracao(
             progresso=lambda i, total: fila.put(("progresso", i, total)),
             etapa=lambda mensagem: fila.put(("etapa", mensagem)),
             cancelar=cancelar,
+            indice_precalculado=indice_precalculado,
+            avisos_precalculados=avisos_precalculados,
         )
-        fila.put(("ok", sim))
+        fila.put(("ok", sim, job.get("pdf_id")))
     except Exception as e:
         fila.put(("erro", str(e), time.perf_counter() - inicio))
 
@@ -412,7 +448,8 @@ def _painel_geracao():
         elif tipo == "progresso":
             job["progresso"] = (evento[1] + 1) / evento[2]
         elif tipo == "ok":
-            _finalizar_geracao(evento[1])
+            pdf_id = evento[2] if len(evento) > 2 else None
+            _finalizar_geracao(evento[1], pdf_id)
             st.rerun(scope="app")
             return
         elif tipo == "erro":
@@ -552,8 +589,17 @@ def aba_simulado():
 
     if gerar and arquivo is not None:
         limpar_geracao()
+        indice_precalculado = None
+        avisos_precalculados = None
+        if (
+            not filtro_ativo
+            and st.session_state.get("chat_index_pdf_id") == st.session_state.pdf_id
+        ):
+            indice_precalculado = st.session_state.get("chat_index")
+            avisos_precalculados = st.session_state.get("chat_index_avisos", [])
         job = {
             "id": time.time_ns(),
+            "pdf_id": st.session_state.pdf_id,
             "fila": queue.Queue(),
             "cancelar": threading.Event(),
             "parando": False,
@@ -572,6 +618,8 @@ def aba_simulado():
                 provedor,
                 pagina_inicio if filtro_ativo else None,
                 pagina_fim if filtro_ativo else None,
+                indice_precalculado,
+                avisos_precalculados,
             ),
             daemon=True,
         ).start()
@@ -781,6 +829,245 @@ def aba_fundamentos():
     )
 
 
+def _indice_do_pdf():
+    if st.session_state.get("pdf_bytes") is None:
+        return None
+    if (
+        st.session_state.get("chat_index") is not None
+        and st.session_state.get("chat_index_pdf_id") == st.session_state.pdf_id
+    ):
+        return st.session_state.chat_index
+    paginas = extrair_paginas(st.session_state.pdf_bytes)
+    validar_texto(paginas)
+    chunks, avisos = chunk_por_paginas(paginas, max_tokens=250, sobreposicao=40)
+    if not chunks:
+        raise ValueError("Não encontrei texto aproveitável no PDF.")
+    indice = Indice(get_model(MODELO_PADRAO), chunks)
+    st.session_state.chat_index = indice
+    st.session_state.chat_index_pdf_id = st.session_state.pdf_id
+    st.session_state.chat_index_avisos = avisos
+    return indice
+
+
+def aba_assistente():
+    st.markdown(
+        """
+        <style>
+        .questia-chat-intro {
+            padding: 1rem 1.15rem;
+            margin: .4rem 0 1.1rem;
+            border: 1px solid color-mix(in srgb, var(--primary-color) 28%, var(--secondary-background-color));
+            border-radius: 1rem;
+            background: linear-gradient(115deg,
+                color-mix(in srgb, var(--primary-color) 10%, var(--secondary-background-color)),
+                var(--secondary-background-color));
+        }
+        .questia-chat-kicker {
+            color: var(--primary-color);
+            font-size: .73rem;
+            font-weight: 700;
+            letter-spacing: .09em;
+            text-transform: uppercase;
+            margin-bottom: .25rem;
+        }
+        .questia-chat-status {
+            color: var(--text-color);
+            opacity: .76;
+            font-size: .88rem;
+            margin: 0;
+        }
+        div[class*="st-key-chat_user_"] {
+            width: 82%;
+            margin: .7rem 0 .7rem auto;
+            padding: .5rem 1rem .8rem;
+            border: 1px solid color-mix(in srgb, #25d366 55%, var(--secondary-background-color));
+            border-radius: 1.1rem .35rem 1.1rem 1.1rem;
+            background: color-mix(in srgb, #25d366 25%, var(--secondary-background-color));
+            color: var(--text-color);
+        }
+        div[class*="st-key-chat_assistant_"] {
+            width: 88%;
+            margin: .7rem auto .7rem 0;
+            padding: .5rem 1rem .8rem;
+            border: 1px solid color-mix(in srgb, #4b91e2 48%, var(--secondary-background-color));
+            border-radius: .35rem 1.1rem 1.1rem 1.1rem;
+            background: color-mix(in srgb, #4b91e2 17%, var(--secondary-background-color));
+            color: var(--text-color);
+        }
+        .questia-chat-author {
+            margin: 0 0 .35rem;
+            font-size: .78rem;
+            font-weight: 700;
+        }
+        .questia-chat-author-user {
+            color: color-mix(in srgb, #087e65 78%, var(--text-color));
+        }
+        .questia-chat-author-assistant {
+            color: color-mix(in srgb, #2563a8 78%, var(--text-color));
+        }
+        div[class*="st-key-chat_user_"] [data-testid="stMarkdownContainer"] p,
+        div[class*="st-key-chat_assistant_"] [data-testid="stMarkdownContainer"] p {
+            line-height: 1.62;
+        }
+        div[data-testid="stChatInput"] {
+            border-radius: 1rem;
+            border-color: color-mix(in srgb, var(--primary-color) 45%, var(--secondary-background-color));
+            box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 9%, transparent);
+        }
+        @media (max-width: 640px) {
+            div[class*="st-key-chat_user_"],
+            div[class*="st-key-chat_assistant_"] {
+                width: 100%;
+                margin-left: 0;
+                margin-right: 0;
+            }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.subheader("Converse com seu material")
+    st.caption(
+        "Faça perguntas ou peça questões, resumos, flashcards e planos de estudo. "
+        "A conversa fica disponível durante esta sessão."
+    )
+    if st.session_state.get("pdf_bytes") is None:
+        st.info("Primeiro, carregue um PDF na aba Simulado.")
+        return
+
+    paginas_pdf = st.session_state.get("pdf_total_paginas", 0)
+    st.markdown(
+        "<div class='questia-chat-intro'>"
+        "<div class='questia-chat-kicker'>Assistente de estudos</div>"
+        f"<p class='questia-chat-status'>Documento conectado · {paginas_pdf} páginas · "
+        "Pergunte, peça uma explicação ou solicite uma atividade.</p>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    try:
+        config = carregar_configuracao()
+    except Exception as erro:
+        st.error(f"Não consegui carregar os padrões do assistente: {erro}")
+        return
+
+    with st.expander("Preferências do assistente", expanded=False):
+        estilos = config["estilos"]
+        estilo_atual = st.session_state.get("chat_estilo", "simples")
+        estilo = st.selectbox(
+            "Estilo de explicação",
+            options=list(estilos),
+            index=list(estilos).index(estilo_atual) if estilo_atual in estilos else 0,
+            format_func=lambda chave: estilos[chave]["nome"],
+            key="chat_estilo_seletor",
+        )
+        st.session_state.chat_estilo = estilo
+
+        provedores = provedores_para_ui()
+        provedor_inicial_chat = provedor_inicial()
+        if provedor_inicial_chat not in provedores and provedores:
+            provedor_inicial_chat = provedores[0]
+        if not provedores:
+            st.error("Nenhum provedor disponível. Configure uma chave no .env.")
+            return
+        provedor = st.selectbox(
+            "Provedor do assistente",
+            provedores,
+            index=provedores.index(provedor_inicial_chat),
+            format_func=rotulo_provedor,
+            key="chat_provedor",
+        )
+        opcoes = modelos_do_provedor(provedor)
+        try:
+            modelo_padrao = get_modelo(provedor)
+        except Exception:
+            modelo_padrao = opcoes[0] if opcoes else ""
+        if modelo_padrao and modelo_padrao not in opcoes:
+            opcoes = [modelo_padrao, *opcoes]
+        modelo = st.selectbox(
+            "Modelo do assistente",
+            opcoes,
+            index=opcoes.index(modelo_padrao) if modelo_padrao in opcoes else 0,
+            format_func=lambda nome: rotulo_modelo(provedor, nome),
+            key="chat_modelo",
+        )
+
+    if st.button("Limpar conversa", key="chat_limpar"):
+        st.session_state.chat_messages = limpar_memoria()
+        st.rerun()
+
+    pedido_sugerido = None
+    if not st.session_state.chat_messages:
+        st.caption("Comece com uma pergunta ou escolha uma sugestão:")
+        col_a, col_b, col_c = st.columns(3)
+        if col_a.button("Do que trata o PDF?", key="sugestao_visao_geral", use_container_width=True):
+            pedido_sugerido = "Do que se trata este arquivo?"
+        if col_b.button("Explique um conceito", key="sugestao_explicacao", use_container_width=True):
+            pedido_sugerido = "Explique os principais conceitos deste material."
+        if col_c.button("Crie questões", key="sugestao_questoes", use_container_width=True):
+            pedido_sugerido = "Crie 3 questões sobre os assuntos principais do PDF."
+
+    for indice_mensagem, mensagem in enumerate(st.session_state.chat_messages):
+        eh_usuario = mensagem["role"] == "user"
+        papel = "user" if eh_usuario else "assistant"
+        autor = "Você" if eh_usuario else "QuestIA · assistente"
+        autor_classe = "user" if eh_usuario else "assistant"
+        with st.container(key=f"chat_{papel}_{indice_mensagem}"):
+            st.markdown(
+                f"<div class='questia-chat-author questia-chat-author-{autor_classe}'>"
+                f"{'🎓' if eh_usuario else '📘'} &nbsp; {autor}</div>",
+                unsafe_allow_html=True,
+            )
+            if mensagem.get("erro"):
+                st.error(mensagem["content"])
+            else:
+                st.markdown(mensagem["content"])
+            if mensagem.get("acao"):
+                rotulo = ROTULOS_ACAO_CHAT.get(mensagem["acao"], mensagem["acao"])
+                st.caption(f"Ação · {rotulo}")
+            if mensagem.get("fontes"):
+                with st.expander("Fontes consultadas"):
+                    for fonte in mensagem["fontes"]:
+                        score = (
+                            f" · score {fonte['score']:.3f}"
+                            if fonte.get("score") is not None
+                            else ""
+                        )
+                        st.markdown(f"**{fonte['pagina']}**{score}")
+                        st.caption(fonte["texto"][:700])
+
+    pedido = st.chat_input("Escreva sua mensagem…") or pedido_sugerido
+    if pedido:
+        st.session_state.chat_messages = adicionar_mensagem(
+            st.session_state.chat_messages, "user", pedido
+        )
+        try:
+            with st.spinner("Analisando o pedido e consultando o material..."):
+                indice = _indice_do_pdf()
+                acao, resposta, fontes = processar_mensagem(
+                    pedido,
+                    st.session_state.chat_messages,
+                    indice,
+                    estilo,
+                    modelo,
+                    provedor,
+                )
+            st.session_state.chat_messages = adicionar_mensagem(
+                st.session_state.chat_messages,
+                "assistant",
+                resposta,
+            )
+            st.session_state.chat_messages[-1].update({"acao": acao, "fontes": fontes})
+        except Exception as erro:
+            st.session_state.chat_messages = adicionar_mensagem(
+                st.session_state.chat_messages,
+                "assistant",
+                f"Não consegui concluir esse pedido: {erro}",
+            )
+            st.session_state.chat_messages[-1]["erro"] = True
+        st.rerun()
+
+
 init_state()
 st.title("QuestIA")
 st.caption(
@@ -788,10 +1075,14 @@ st.caption(
     "página de origem."
 )
 
-aba1, aba2, aba3 = st.tabs(["Simulado", "Como funcionou", "Fundamentos"])
+aba1, aba2, aba3, aba4 = st.tabs(
+    ["Simulado", "Assistente", "Como funcionou", "Fundamentos"]
+)
 with aba1:
     aba_simulado()
 with aba2:
-    aba_como_funcionou()
+    aba_assistente()
 with aba3:
+    aba_como_funcionou()
+with aba4:
     aba_fundamentos()
