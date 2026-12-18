@@ -1,11 +1,14 @@
+import json
 import sys
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, ".")
 
 from src.agent import _pedido_de_visao_geral, carregar_configuracao, processar_mensagem
 from src.chunking import Chunk
-from src.schemas_agent import Intencao
+from src.retrieval import Trecho
+from src.schemas_agent import MAX_ACOES, Intencao
 
 
 def testar_campos_nulos_e_invalidos():
@@ -30,6 +33,8 @@ def testar_identificacao_de_visao_geral():
     assert _pedido_de_visao_geral("Do que se trata esse arquivo?")
     assert _pedido_de_visao_geral("Qual é o conteúdo do PDF?")
     assert not _pedido_de_visao_geral("Como funciona o mock?")
+    assert not _pedido_de_visao_geral("Explique o PDF e crie 3 questões.")
+    assert not _pedido_de_visao_geral("Resuma o arquivo e crie 3 flashcards.")
 
 
 def testar_visao_geral_amostra_o_documento():
@@ -74,6 +79,99 @@ def testar_configuracao_de_acoes_e_estilos():
     config = carregar_configuracao()
     assert "visao_geral" in config["acoes"]
     assert "simples" in config["estilos"]
+    assert "quantidade" in config["acoes"]["flashcards"]["parametros"]
+
+
+def executar_pedido(respostas, progresso=None):
+    chunk = Chunk("Uma falha pode revelar um defeito.", [2], 8)
+    indice = SimpleNamespace(
+        chunks=[chunk], buscar=Mock(return_value=[Trecho(chunk, 0.8)])
+    )
+    with patch("src.agent.chat", side_effect=respostas) as chat:
+        resultado = processar_mensagem(
+            "Resuma o arquivo e crie 3 flashcards.", [], indice, "simples",
+            "modelo-teste", "nvidia", progresso=progresso,
+        )
+    return resultado, chat.call_args_list, indice.buscar
+
+
+def testar_pedido_composto():
+    roteiro = {"acoes": [
+        {"acao": "resumo"},
+        {"acao": "flashcards", "consulta": "falhas", "quantidade": 3},
+    ]}
+    progresso = Mock()
+    resultado, chamadas, buscar = executar_pedido(
+        [json.dumps(roteiro), "Resumo das falhas", "Cartões sobre falhas"], progresso
+    )
+    acao, texto, fontes = resultado
+    assert acao == "multiplas"
+    assert texto.index("Resumo das falhas") < texto.index("Cartões sobre falhas")
+    assert [c.args for c in progresso.call_args_list] == [(1, 2, "Resumo"), (2, 2, "Flashcards")]
+    assert len(fontes) == 1 and fontes[0]["etapas"] == [1, 2]
+    buscar.assert_called_once_with("falhas", top_k=1)
+    prompt_cartoes = chamadas[-1].args[0]
+    assert "3 flashcards" in prompt_cartoes[-1]["content"]
+    assert "Resumo das falhas" in prompt_cartoes[-2]["content"]
+
+
+def testar_validacao_antes_de_executar():
+    for acoes in [
+        [],
+        [{"acao": "resumo"}] * (MAX_ACOES + 1),
+        [{"acao": "resumo"}, {"acao": "nao_cadastrada"}],
+        [{"acao": "questoes", "quantidade": 11}],
+        [{"acao": "resumo", "dias": 1}],
+        [{"acao": "plano_estudo", "minutos_por_dia": 3}],
+        [{"acao": "plano_estudo", "dias": 999}],
+    ]:
+        with patch("src.agent.executar_acao") as executar:
+            try:
+                executar_pedido([json.dumps({"acoes": acoes})])
+            except ValueError as erro:
+                assert "organizar" in str(erro)
+            else:
+                raise AssertionError(f"Planejamento indevido aceito: {acoes}")
+            executar.assert_not_called()
+
+
+def plano_de_teste(dia, minutos):
+    return json.dumps({
+        "objetivo": "Preparar prova",
+        "etapas": [
+            {"dia": dia, "tema": "Falhas", "duracao_minutos": duracao, "atividade": "Revisar"}
+            for duracao in minutos
+        ],
+    })
+
+
+def testar_limites_e_nova_tentativa():
+    pedido = {"acao": "plano_estudo", "dias": 2, "minutos_por_dia": 15}
+    for invalido, motivo in [
+        (plano_de_teste(3, [15]), "prazo"),
+        (plano_de_teste(1, [10, 10]), "soma 20"),
+    ]:
+        resultado, chamadas, _ = executar_pedido([
+            json.dumps(pedido), invalido, plano_de_teste(2, [10, 5])
+        ])
+        assert resultado[0] == "plano_estudo" and "Dia 2" in resultado[1]
+        assert len(chamadas) == 3 and motivo in chamadas[-1].args[0][-1]["content"]
+
+
+def testar_falha_parcial():
+    roteiro = {"acoes": [
+        {"acao": "resumo"},
+        {"acao": "plano_estudo", "dias": 2, "minutos_por_dia": 15},
+        {"acao": "flashcards"},
+    ]}
+    invalido = plano_de_teste(3, [90])
+    resultado, _, _ = executar_pedido([
+        json.dumps(roteiro), "Primeira resposta", invalido, invalido, "Última resposta"
+    ])
+    texto = resultado[1]
+    assert "Primeira resposta" in texto and "Última resposta" in texto
+    assert "Não consegui validar o plano" in texto and "90 min" not in texto
+    assert resultado[2][0]["etapas"] == [1, 3]
 
 
 def main():
@@ -81,7 +179,11 @@ def main():
     testar_identificacao_de_visao_geral()
     testar_visao_geral_amostra_o_documento()
     testar_configuracao_de_acoes_e_estilos()
-    print("[OK] roteamento, memória de intenção e visão geral do agente")
+    testar_pedido_composto()
+    testar_validacao_antes_de_executar()
+    testar_limites_e_nova_tentativa()
+    testar_falha_parcial()
+    print("[OK] roteamento, pedidos compostos, limites diários e falhas parciais")
 
 
 if __name__ == "__main__":

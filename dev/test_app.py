@@ -1,7 +1,10 @@
+import os
 import queue
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
 
@@ -84,6 +87,38 @@ def testar_render_chat_com_autores_e_fontes() -> None:
     assert any("QuestIA" in texto for texto in markdown)
     assert any(exp.label == "Fontes consultadas" for exp in at.expander)
     print("[OK] chat renderiza autores, balões e fontes")
+
+
+def testar_chat_composto_e_historico() -> None:
+    pdf = RAIZ / "eval" / "pdfs" / "Aula01_ConceitosBasicos.pdf"
+    at = _app().run(timeout=60)
+    at.file_uploader[0].set_value((pdf.name, pdf.read_bytes(), "application/pdf")).run(timeout=60)
+    at.session_state["chat_index"] = SimpleNamespace(
+        chunks=[CHUNK], buscar=lambda consulta, top_k: [Trecho(CHUNK, 0.9)]
+    )
+    at.session_state["chat_index_pdf_id"] = at.session_state["pdf_id"]
+    pedido = "Resuma o arquivo e crie 3 flashcards."
+    respostas = [
+        '{"acoes":[{"acao":"resumo"},{"acao":"flashcards","quantidade":3}]}',
+        "Resumo de teste", "Cartões de teste",
+        '{"acoes":[{"acao":"pergunta","consulta":"Onde fica a clorofila?"}]}',
+        "Nos cloroplastos.",
+    ]
+    with patch("src.agent.chat", side_effect=respostas) as chat:
+        at.chat_input[0].set_value(pedido).run(timeout=60)
+        assert not at.exception, at.exception
+        mensagens = at.session_state["chat_messages"]
+        assert len(mensagens) == 2 and mensagens[1]["acao"] == "multiplas"
+        assert "1. Resumo" in mensagens[1]["content"] and "2. Flashcards" in mensagens[1]["content"]
+        assert any("Etapas 1, 2" in m.value for m in at.markdown)
+        assert sum(m["content"] == pedido for m in chat.call_args_list[0].args[0]) == 1
+        at.chat_input[0].set_value("Onde fica isso?").run(timeout=60)
+        assert not at.exception, at.exception
+        historico = chat.call_args_list[3].args[0]
+        assert [m["role"] for m in historico] == ["system", "user", "assistant", "user"]
+        assert historico[1]["content"] == pedido and "Cartões de teste" in historico[2]["content"]
+        assert at.session_state["chat_messages"][-1]["content"] == "Nos cloroplastos."
+    print("[OK] chat combina ações, identifica fontes e envia o pedido uma única vez")
 
 
 def testar_finalizacao_via_fila() -> None:
@@ -199,9 +234,11 @@ def testar_filtro_de_paginas_na_ui() -> None:
     print("[OK] filtro opcional de páginas na interface")
 
 
+@patch.dict(os.environ, {"QUESTLY_DB_ENABLED": "false"})
 def main() -> None:
     testar_render_inicial()
     testar_render_chat_com_autores_e_fontes()
+    testar_chat_composto_e_historico()
     testar_finalizacao_via_fila()
     testar_botao_parar()
     testar_toggle_catalogo()

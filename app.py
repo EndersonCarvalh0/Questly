@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import queue
@@ -5,11 +6,13 @@ import threading
 import time
 
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.agent import carregar_configuracao, processar_mensagem
 from src.chunking import MODELO_PADRAO, chunk_por_paginas, contar_tokens, get_model
+from src.database import banco_habilitado
 from src.ingest import contar_paginas, extrair_paginas, validar_texto
-from src.memory import adicionar_mensagem, limpar_memoria
+from src.memory import MAX_MESSAGES, Memoria, adicionar_mensagem, limpar_memoria
 from src.llm import (
     get_client,
     get_modelo,
@@ -23,6 +26,29 @@ from src.prompts import prompt_v1, prompt_v2
 from src.retrieval import Indice
 
 st.set_page_config(page_title="QuestIA", page_icon="📄", layout="wide")
+
+# Tradutores podem substituir nós de texto e quebrar as atualizações do React.
+# O app já está em português; configure o documento antes de renderizar as abas.
+st.html(
+    """
+    <script>
+    (() => {
+        const raiz = document.documentElement;
+        raiz.lang = "pt-BR";
+        raiz.setAttribute("translate", "no");
+        raiz.classList.add("notranslate");
+        let meta = document.querySelector('meta[name="google"]');
+        if (!meta) {
+            meta = document.createElement("meta");
+            meta.name = "google";
+            document.head.appendChild(meta);
+        }
+        meta.content = "notranslate";
+    })();
+    </script>
+    """,
+    unsafe_allow_javascript=True,
+)
 
 # Modelos liberados para a conta da equipe (models.list() mostra o catálogo
 # inteiro, mas alguns dão 404). O usuário também pode carregar o catálogo.
@@ -40,14 +66,6 @@ STATUS_TESTE = {
     "falhou": "FALHOU",
     "corrigida": "CORRIGIDA",
     "nao_executado": "NÃO EXECUTADO",
-}
-ROTULOS_ACAO_CHAT = {
-    "pergunta": "Consulta ao material",
-    "visao_geral": "Visão geral do documento",
-    "questoes": "Questões",
-    "resumo": "Resumo",
-    "flashcards": "Flashcards",
-    "plano_estudo": "Plano de estudo",
 }
 
 
@@ -83,6 +101,9 @@ def init_state():
         "chat_index_pdf_id": None,
         "chat_messages": [],
         "chat_estilo": "simples",
+        "chat_banco_id": None,
+        "chat_banco_erro": None,
+        "chat_anteriores": False,
     }.items():
         st.session_state.setdefault(chave, valor)
 
@@ -146,6 +167,7 @@ def _preparar_pdf(arquivo) -> tuple[int, str | None]:
         st.session_state.chat_index = None
         st.session_state.chat_index_pdf_id = None
         st.session_state.chat_messages = limpar_memoria()
+        st.session_state.chat_banco_id = None
         return 0, None
 
     assinatura = (
@@ -161,9 +183,13 @@ def _preparar_pdf(arquivo) -> tuple[int, str | None]:
 
     st.session_state.pdf_id += 1
     st.session_state.pdf_assinatura = assinatura
+    st.session_state.chat_banco_id = None
+    st.session_state.chat_banco_erro = None
+    st.session_state.chat_anteriores = False
     try:
         dados = arquivo.getvalue()
         st.session_state.pdf_bytes = dados
+        st.session_state.pdf_sha256 = hashlib.sha256(dados).hexdigest()
         st.session_state.chat_index = None
         st.session_state.chat_index_pdf_id = None
         st.session_state.chat_messages = limpar_memoria()
@@ -849,6 +875,76 @@ def _indice_do_pdf():
     return indice
 
 
+def _memoria_do_pdf() -> Memoria | None:
+    estado = st.session_state
+    if not banco_habilitado():
+        st.caption("Conversa temporária · disponível apenas nesta sessão.")
+        return None
+
+    perfil = os.getenv("QUESTLY_PERFIL", "").strip() or "local"
+    memoria = Memoria(perfil, estado.pdf_sha256)
+    if estado.chat_banco_id != memoria:
+        estado.chat_banco_id = memoria
+        estado.chat_banco_erro = None
+        estado.chat_anteriores = False
+        estado.chat_messages = limpar_memoria()
+        try:
+            estilo, mensagens = memoria.carregar(MAX_MESSAGES + 1)
+            estado.chat_estilo = estilo
+            estado.chat_estilo_seletor = estilo
+            estado.chat_messages = mensagens[-MAX_MESSAGES:]
+            estado.chat_anteriores = len(mensagens) > MAX_MESSAGES
+        except (SQLAlchemyError, ValueError):
+            estado.chat_banco_erro = "Não consegui recuperar a conversa do MariaDB."
+
+    if estado.chat_banco_erro:
+        st.warning(
+            estado.chat_banco_erro + " A conversa continua nesta sessão. "
+            "Recarregar substitui as mensagens temporárias pelo histórico salvo."
+        )
+        if st.button("Recarregar histórico salvo", key="chat_reconectar"):
+            estado.chat_banco_id = None
+            st.rerun()
+        return None
+
+    st.caption(
+        f"MariaDB · Perfil local **{perfil}** · Mensagens e trechos consultados ficam "
+        "salvos. Reenvie este PDF para retomar a conversa."
+    )
+    return memoria
+
+
+def _controles_historico(memoria: Memoria | None) -> None:
+    estado = st.session_state
+    if memoria is None:
+        if st.button("Limpar conversa nesta sessão", key="chat_limpar"):
+            estado.chat_messages = limpar_memoria()
+            st.rerun()
+        return
+
+    if estado.chat_anteriores and st.button("Mostrar mensagens anteriores"):
+        limite = len(estado.chat_messages) + MAX_MESSAGES
+        try:
+            _, mensagens = memoria.carregar(limite + 1)
+            estado.chat_messages = mensagens[-limite:]
+            estado.chat_anteriores = len(mensagens) > limite
+        except (SQLAlchemyError, ValueError):
+            estado.chat_banco_erro = "Não consegui carregar as mensagens anteriores."
+        st.rerun()
+
+    with st.popover("Limpar conversa"):
+        st.write("Isso apaga todo o histórico deste PDF no perfil atual, inclusive no MariaDB.")
+        if st.button("Confirmar exclusão", key="chat_limpar"):
+            try:
+                memoria.limpar()
+            except (SQLAlchemyError, ValueError):
+                st.error("Não consegui confirmar a exclusão no MariaDB. Tente de novo.")
+                return
+            estado.chat_messages = limpar_memoria()
+            estado.chat_anteriores = False
+            st.rerun()
+
+
 def aba_assistente():
     st.markdown(
         """
@@ -928,10 +1024,10 @@ def aba_assistente():
     )
     st.subheader("Converse com seu material")
     st.caption(
-        "Faça perguntas ou peça questões, resumos, flashcards e planos de estudo. "
-        "A conversa fica disponível durante esta sessão."
+        "Combine pedidos na mesma mensagem. Experimente “Resuma o PDF, crie três "
+        "flashcards e monte um plano para dois dias de 15 minutos”."
     )
-    if st.session_state.get("pdf_bytes") is None:
+    if st.session_state.get("pdf_bytes") is None or st.session_state.pdf_erro:
         st.info("Primeiro, carregue um PDF na aba Simulado.")
         return
 
@@ -951,17 +1047,25 @@ def aba_assistente():
         st.error(f"Não consegui carregar os padrões do assistente: {erro}")
         return
 
+    memoria = _memoria_do_pdf()
     with st.expander("Preferências do assistente", expanded=False):
         estilos = config["estilos"]
         estilo_atual = st.session_state.get("chat_estilo", "simples")
+        if st.session_state.get("chat_estilo_seletor") not in estilos:
+            st.session_state.chat_estilo_seletor = estilo_atual if estilo_atual in estilos else "simples"
         estilo = st.selectbox(
             "Estilo de explicação",
             options=list(estilos),
-            index=list(estilos).index(estilo_atual) if estilo_atual in estilos else 0,
             format_func=lambda chave: estilos[chave]["nome"],
             key="chat_estilo_seletor",
         )
         st.session_state.chat_estilo = estilo
+        if memoria and estilo != estilo_atual:
+            try:
+                memoria.salvar_estilo(estilo)
+            except (SQLAlchemyError, ValueError):
+                st.session_state.chat_banco_erro = "Não consegui salvar o estilo de explicação."
+                st.rerun()
 
         provedores = provedores_para_ui()
         provedor_inicial_chat = provedor_inicial()
@@ -992,9 +1096,7 @@ def aba_assistente():
             key="chat_modelo",
         )
 
-    if st.button("Limpar conversa", key="chat_limpar"):
-        st.session_state.chat_messages = limpar_memoria()
-        st.rerun()
+    _controles_historico(memoria)
 
     pedido_sugerido = None
     if not st.session_state.chat_messages:
@@ -1002,8 +1104,8 @@ def aba_assistente():
         col_a, col_b, col_c = st.columns(3)
         if col_a.button("Do que trata o PDF?", key="sugestao_visao_geral", use_container_width=True):
             pedido_sugerido = "Do que se trata este arquivo?"
-        if col_b.button("Explique um conceito", key="sugestao_explicacao", use_container_width=True):
-            pedido_sugerido = "Explique os principais conceitos deste material."
+        if col_b.button("Resumo e flashcards", key="sugestao_revisao", use_container_width=True):
+            pedido_sugerido = "Resuma o arquivo e crie 3 flashcards sobre os principais conceitos."
         if col_c.button("Crie questões", key="sugestao_questoes", use_container_width=True):
             pedido_sugerido = "Crie 3 questões sobre os assuntos principais do PDF."
 
@@ -1022,9 +1124,9 @@ def aba_assistente():
                 st.error(mensagem["content"])
             else:
                 st.markdown(mensagem["content"])
-            if mensagem.get("acao"):
-                rotulo = ROTULOS_ACAO_CHAT.get(mensagem["acao"], mensagem["acao"])
-                st.caption(f"Ação · {rotulo}")
+            acao = mensagem.get("acao")
+            if acao in config["acoes"]:
+                st.caption(f"Ação · {config['acoes'][acao]['nome']}")
             if mensagem.get("fontes"):
                 with st.expander("Fontes consultadas"):
                     for fonte in mensagem["fontes"]:
@@ -1033,24 +1135,33 @@ def aba_assistente():
                             if fonte.get("score") is not None
                             else ""
                         )
-                        st.markdown(f"**{fonte['pagina']}**{score}")
+                        etapas = fonte.get("etapas", [])
+                        uso = " · Etapas " + ", ".join(map(str, etapas)) if etapas else ""
+                        st.markdown(f"**{fonte['pagina']}**{score}{uso}")
                         st.caption(fonte["texto"][:700])
 
     pedido = st.chat_input("Escreva sua mensagem…") or pedido_sugerido
     if pedido:
+        historico_anterior = st.session_state.chat_messages
         st.session_state.chat_messages = adicionar_mensagem(
-            st.session_state.chat_messages, "user", pedido
+            historico_anterior, "user", pedido
         )
+        andamento = st.empty()
+
+        def mostrar_etapa(numero, total, nome):
+            andamento.progress((numero - 1) / total, text=f"Etapa {numero} de {total} · {nome}")
+
         try:
-            with st.spinner("Analisando o pedido e consultando o material..."):
+            with st.spinner("Consultando o material..."):
                 indice = _indice_do_pdf()
                 acao, resposta, fontes = processar_mensagem(
                     pedido,
-                    st.session_state.chat_messages,
+                    historico_anterior,
                     indice,
                     estilo,
                     modelo,
                     provedor,
+                    progresso=mostrar_etapa,
                 )
             st.session_state.chat_messages = adicionar_mensagem(
                 st.session_state.chat_messages,
@@ -1058,6 +1169,15 @@ def aba_assistente():
                 resposta,
             )
             st.session_state.chat_messages[-1].update({"acao": acao, "fontes": fontes})
+            if memoria:
+                try:
+                    memoria.salvar_turno(
+                        st.session_state.pdf_assinatura[0], pedido, resposta, acao, fontes
+                    )
+                    if len(historico_anterior) + 2 > MAX_MESSAGES:
+                        st.session_state.chat_anteriores = True
+                except (SQLAlchemyError, ValueError):
+                    st.session_state.chat_banco_erro = "Não consegui confirmar a gravação no MariaDB."
         except Exception as erro:
             st.session_state.chat_messages = adicionar_mensagem(
                 st.session_state.chat_messages,

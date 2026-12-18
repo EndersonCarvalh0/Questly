@@ -1,4 +1,5 @@
 .env
+.env.mariadb
 .venv/
 __pycache__/
 *.pyc

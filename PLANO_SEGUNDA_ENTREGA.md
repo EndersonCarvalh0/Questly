@@ -10,7 +10,8 @@ A entrega deve demonstrar uma experiência mais aberta, parecida com um assisten
 
 - [x] Definir ações e estilos de explicação em JSON.
 - [x] Criar schemas validados para intenção e plano de estudo.
-- [x] Adicionar chat com memória temporária na sessão.
+- [x] Adicionar chat com memória de sessão e persistência opcional no MariaDB.
+- [x] Recuperar conversas por perfil e conteúdo do PDF, com fontes e estilo de explicação.
 - [x] Conectar perguntas, questões, resumo, flashcards e plano ao PDF por RAG.
 - [x] Mostrar trechos e páginas consultados no chat.
 - [x] Gerar visão geral do documento com trechos distribuídos pelo PDF.
@@ -30,7 +31,7 @@ O projeto já:
 - gera questões de múltipla escolha com gabarito, justificativa e evidência;
 - valida o formato da resposta e se a evidência aparece no material;
 - oferece uma interface em Streamlit organizada em fluxos de geração de simulado;
-- mantém resultados na sessão atual, sem histórico persistente entre sessões.
+- recupera o histórico do chat pelo conteúdo do PDF quando o MariaDB está configurado.
 
 Essas partes devem ser reaproveitadas. A principal mudança da segunda entrega é adicionar uma conversa de linguagem natural e encaminhar os pedidos para ações bem definidas.
 
@@ -62,11 +63,11 @@ Essas partes devem ser reaproveitadas. A principal mudança da segunda entrega �
    - Incluir duração estimada e uma atividade por etapa.
    - Retornar o plano em estrutura validada e apresentá-lo de forma legível.
 
-5. **Memória temporária da conversa**
+5. **Memória da conversa**
    - Guardar as mensagens recentes em `st.session_state`.
    - Manter o material ativo, estilo de explicação escolhido e atividades geradas durante a sessão.
    - Permitir limpar ou reiniciar a conversa.
-   - Informar na documentação que essa memória termina quando a sessão é encerrada ou reiniciada.
+   - Mostrar quando a conversa fica apenas na sessão e quando o MariaDB registra as mensagens.
 
 6. **Padrões de explicação configuráveis em JSON**
    - Criar um arquivo de configuração com estilos como `simples`, `passo_a_passo` e `analogia`.
@@ -78,7 +79,7 @@ Essas partes devem ser reaproveitadas. A principal mudança da segunda entrega �
 
 Os itens abaixo são possíveis, mas ficam fora do escopo recomendado para esta entrega:
 
-- **Memória persistente:** salvar histórico, preferências e progresso em SQLite ou outro banco de dados para uso em sessões futuras.
+- **Progresso pedagógico:** registrar as notas e respostas dos simulados no MariaDB para acompanhar a evolução do aluno.
 - **Envio de e-mail:** integrar um serviço de e-mail, configurar credenciais e pedir confirmação do usuário antes do envio. Como etapa intermediária, permitir copiar ou baixar o plano e o resumo.
 - **Mais tipos de atividades:** exercícios discursivos, mapas conceituais, revisão espaçada, cartões com repetição, desafios e atividades adaptadas ao desempenho.
 - **Identificação de fluxo mais avançada:** permitir que o modelo escolha entre mais ferramentas, com registro da decisão e validação rigorosa dos argumentos.
@@ -110,10 +111,13 @@ Adaptar os nomes à organização final do repositório, mas manter responsabili
 ```text
 app.py                         interface Streamlit e estado da sessão
 src/agent.py                   roteamento e execução das ações do assistente
-src/memory.py                  histórico temporário da conversa
+src/memory.py                  histórico por perfil e PDF
+src/database.py                conexão e tabelas do MariaDB
+migrations/                    migrações do banco com Alembic
 src/schemas_agent.py           schemas Pydantic para intenção e plano
 src/prompts.py                 prompts existentes e instruções do assistente
-config/estilos_explicacao.json estilos de resposta e catálogo de ações
+config/estilos_explicacao.json estilos de resposta
+config/funcoes.json            catálogo de ações
 ```
 
 O pipeline atual de geração de questões e os módulos de ingestão, chunking, recuperação e validação devem ser reutilizados sempre que possível.
@@ -129,7 +133,7 @@ O pipeline atual de geração de questões e os módulos de ingestão, chunking,
 
 **Concluída quando:** cada intenção e saída tiver campos documentados e validação definida.
 
-### Etapa 2 — Criar o chat e memória temporária — concluída
+### Etapa 2 — Criar o chat e a memória da conversa — concluída
 
 - Adicionar a interface de chat no Streamlit.
 - Guardar mensagens em `st.session_state`.
@@ -179,7 +183,7 @@ O pipeline atual de geração de questões e os módulos de ingestão, chunking,
 ### Etapa 7 — Documentar a entrega — concluída
 
 - Atualizar o README com as novas capacidades e limitações.
-- Explicar a diferença entre memória da sessão e memória persistente futura.
+- Explicar a diferença entre a memória da sessão e o histórico no MariaDB.
 - Descrever o roteamento, as funções disponíveis, o JSON e os schemas.
 - Incluir um roteiro curto de demonstração.
 
@@ -202,11 +206,11 @@ O pipeline atual de geração de questões e os módulos de ingestão, chunking,
 3. Pedir uma explicação passo a passo e mostrar a mudança de estilo.
 4. Pedir questões sobre um tema e demonstrar o reaproveitamento do gerador atual.
 5. Informar objetivo, prazo e tempo diário e pedir um plano de estudo.
-6. Mostrar o histórico temporário e a opção para limpar a conversa.
-7. Explicar que persistência, e-mail e atividades avançadas estão planejados para versões futuras.
+6. Abrir uma nova sessão com o MariaDB ativo, reenviar o mesmo PDF e mostrar a recuperação da conversa.
+7. Apresentar a opção de limpar o histórico desse PDF e as próximas etapas de acompanhamento pedagógico.
 
 ## 10. Resumo de prioridade
 
 **Fazer nesta entrega:** chat livre, RAG com fontes, memória da sessão, roteamento limitado, questões, plano de estudo, uma atividade complementar e estilos de explicação configurados em JSON.
 
-**Deixar para depois:** memória persistente, envio de e-mail, biblioteca de vários PDFs, autenticação, publicação em nuvem e personalização baseada no desempenho longitudinal.
+**Deixar para depois:** histórico de notas, envio de e-mail, biblioteca de vários PDFs, autenticação, publicação em nuvem e personalização baseada no desempenho longitudinal.

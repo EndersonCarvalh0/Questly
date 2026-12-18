@@ -1,0 +1,35 @@
+{
+  "versao": 1,
+  "acoes": {
+    "visao_geral": {
+      "nome": "Visão geral do documento",
+      "descricao": "Explicar do que trata o PDF, seus objetivos e principais conceitos.",
+      "parametros": ["estilo"]
+    },
+    "pergunta": {
+      "nome": "Consulta ao material",
+      "descricao": "Responder a uma dúvida ou explicar um conceito. Inclua a pergunta completa em consulta.",
+      "parametros": ["consulta", "estilo"]
+    },
+    "resumo": {
+      "nome": "Resumo",
+      "descricao": "Resumir o documento inteiro ou um tema em tópicos.",
+      "parametros": ["consulta", "estilo"]
+    },
+    "flashcards": {
+      "nome": "Flashcards",
+      "descricao": "Criar cartões de pergunta e resposta para revisão.",
+      "parametros": ["consulta", "quantidade", "estilo"]
+    },
+    "questoes": {
+      "nome": "Questões",
+      "descricao": "Gerar questões de múltipla escolha com gabarito e evidência do PDF.",
+      "parametros": ["consulta", "quantidade"]
+    },
+    "plano_estudo": {
+      "nome": "Plano de estudo",
+      "descricao": "Organizar atividades de estudo conforme o objetivo, o prazo e o tempo disponível por dia.",
+      "parametros": ["consulta", "objetivo", "dias", "minutos_por_dia"]
+    }
+  }
+}

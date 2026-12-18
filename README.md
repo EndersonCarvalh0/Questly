@@ -1,6 +1,6 @@
 # QuestIA
 
-O app também oferece uma aba **Assistente** para conversar com o PDF, pedir questões, resumos, flashcards ou planos de estudo. O histórico do assistente é temporário e permanece apenas durante a sessão atual.
+Na aba **Assistente**, converse com o PDF, peça questões, resumos, flashcards ou planos de estudo. Com o MariaDB configurado, reenvie o mesmo PDF para retomar a conversa em outra sessão.
 
 Gerador e avaliador de questões de múltipla escolha a partir de um PDF de aula. O app extrai o texto, recupera os trechos mais relevantes com RAG e usa um LLM para criar um simulado com gabarito, justificativa, evidência e página de origem.
 
@@ -18,7 +18,7 @@ O foco é a rastreabilidade: cada questão deve estar sustentada por um trecho r
 8. Mostra o simulado, corrige as respostas e exporta em JSON ou Markdown.
 9. Permite interromper a geração após a questão atual e mostra o tempo do pipeline na aba **Como funcionou**.
 10. Mostra na aba **Como funcionou** os testes executados em cada tentativa, com título e status detalhado.
-11. Permite conversar com o material e encaminha pedidos para ações limitadas, usando padrões de explicação configurados em `config/estilos_explicacao.json`.
+11. Permite combinar atividades em uma mensagem. O assistente seleciona ações de `config/funcoes.json` e usa os estilos de `config/estilos_explicacao.json`.
 
 ### Detalhes da geração
 
@@ -54,7 +54,7 @@ PDF
   -> simulado
 ```
 
-Decisões de arquitetura: o LLM recebe apenas os trechos recuperados (não o PDF inteiro), os embeddings são locais (o material não vai para terceiros), cada chamada gera uma questão (facilita retry e cancelamento), o índice fica em memória e não há banco de dados nem persistência entre sessões.
+O modelo de embeddings e o índice vetorial rodam localmente. O provedor de IA selecionado recebe os trechos recuperados e, no chat, o contexto recente. A geração do simulado pede uma questão por chamada para permitir novas tentativas e cancelamento.
 
 ## Os 5 conteúdos da unidade
 
@@ -132,6 +132,30 @@ Variáveis opcionais:
 | `GROQ_API_KEY` / `GROQ_MODEL` | Configuração do Groq |
 | `GEMINI_API_KEY` / `GEMINI_MODEL` | Configuração do Gemini |
 
+## Memória com MariaDB 11.8
+
+Para configurar o banco local pela primeira vez, instale as dependências do projeto, abra o Docker Desktop e execute na raiz do repositório.
+
+```powershell
+.\.venv\Scripts\python.exe dev\configurar_banco.py
+docker compose --env-file .env.mariadb up -d --wait db
+.\.venv\Scripts\python.exe -m alembic upgrade head
+```
+
+O primeiro comando gera senhas aleatórias em `.env.mariadb` e preserva o arquivo se já existir. Guarde esse arquivo junto com as credenciais locais e fora do Git. O Docker publica o banco `questly` em `127.0.0.1:3307` e conserva os dados em um volume. O aplicativo usa a conta `questly_app`. As migrações do Alembic criam as tabelas e devem ser reaplicadas quando o projeto receber novas versões do esquema.
+
+Para iniciar novamente o banco, use o mesmo comando `docker compose` acima. Para parar sem apagar os dados, use `docker compose --env-file .env.mariadb stop db`. Mudar senhas no arquivo depois de inicializar o volume exige mudar também as senhas correspondentes no servidor.
+
+### Como a memória funciona
+
+- O perfil vem de `QUESTLY_PERFIL` no `.env` e o padrão é `local`. O perfil identifica a instalação e não exige senha. Quem acessar o mesmo aplicativo compartilhará esse perfil. Mantenha o Streamlit restrito ao computador local.
+- O histórico pertence ao perfil e ao conteúdo do PDF (SHA-256). Renomear o arquivo mantém a conversa. Um PDF com outro conteúdo inicia uma conversa separada.
+- O banco guarda o nome e o identificador do arquivo, as mensagens, as ações, os trechos consultados e o estilo de explicação. O PDF original e o índice vetorial ficam na sessão. Remover o PDF da tela preserva o histórico.
+- Ao reabrir o material, o chat mostra as últimas 20 mensagens e permite carregar as anteriores. O agente recebe até seis mensagens recentes. Para apagar as mensagens desse perfil e PDF, abra **Limpar conversa** e confirme a exclusão.
+- `QUESTLY_DB_ENABLED=auto` ativa a persistência quando existe `.env.mariadb` ou a variável de ambiente `MARIADB_DATABASE`. Use `false` para manter apenas a sessão. Quando o banco falha, o chat exibe um aviso e continua em memória. Recarregar o histórico substitui o conteúdo temporário pelo salvo.
+
+Para um servidor MariaDB existente, crie um banco dedicado com codificação `utf8mb4`, configure `MARIADB_HOST`, `MARIADB_PORT`, `MARIADB_DATABASE`, `MARIADB_USER` e `MARIADB_PASSWORD` em `.env.mariadb` ou no ambiente do processo e execute o comando do Alembic. O usuário de migração precisa de permissão para criar e alterar as tabelas do projeto.
+
 ## Provedores
 
 - **NVIDIA NIM:** provedor principal recomendado para a demo. Modelo padrão: `nvidia/nemotron-3.5-bolt-e4b`, escolhido pela equipe por qualidade e velocidade nas tarefas do QuestIA. O app mantém outros modelos e provedores selecionáveis para comparação. A disponibilidade varia por conta; o app tem um botão para carregar o catálogo completo da API ou voltar aos modelos conhecidos.
@@ -152,14 +176,36 @@ Na aba **Simulado**, envie um PDF. Na aba **Assistente**, escreva pedidos em lin
 
 Pedidos amplos como “do que se trata este arquivo?” geram uma visão geral baseada em trechos distribuídos pelo PDF, com referências às páginas.
 
+### Como combinar atividades
+
+Experimente pedir “Resuma o arquivo, crie três flashcards sobre testes de software e organize uma revisão de dois dias com 15 minutos por dia”.
+
+O modelo recebe o catálogo de funções e até seis mensagens anteriores. Ele pode propor uma sequência como esta.
+
+```json
+{
+  "acoes": [
+    {"acao": "resumo"},
+    {"acao": "flashcards", "consulta": "testes de software", "quantidade": 3},
+    {"acao": "plano_estudo", "objetivo": "Revisar testes de software", "dias": 2, "minutos_por_dia": 15}
+  ]
+}
+```
+
+O Python valida a lista inteira antes de começar. Cada pedido pode ter de uma a seis ações. O assistente segue a ordem planejada, mostra o progresso e indica quais etapas consultaram cada trecho. Se uma atividade falhar na validação, as demais podem continuar. Uma falha de conexão ou do provedor interrompe a sequência e preserva as respostas já concluídas.
+
+Para planos de estudo, o padrão é sete dias com até 30 minutos por dia. O aplicativo verifica os dias e soma as durações das atividades de cada dia. Se o plano gerado for inválido, o modelo recebe o motivo e tem uma nova tentativa.
+
+### Como iniciar o aplicativo
+
 ```powershell
-.\.venv\Scripts\python.exe -m streamlit run app.py
+.\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1
 ```
 
 ou, com o ambiente ativado:
 
 ```bash
-streamlit run app.py
+streamlit run app.py --server.address 127.0.0.1
 ```
 
 Acesse `http://localhost:8501`. Depois, envie um PDF de aula, escolha o provedor e o modelo, defina de 1 a 5 questões e clique em **Gerar questões**. O resultado pode ser corrigido e exportado em JSON ou Markdown.
@@ -196,6 +242,13 @@ Testes locais (não usam API):
 .\.venv\Scripts\python.exe dev\test_app.py
 .\.venv\Scripts\python.exe dev\test_agent.py
 .\.venv\Scripts\python.exe dev\test_performance.py
+```
+
+Para testar a memória com MariaDB ativo, execute os comandos abaixo. O teste usa perfis temporários exclusivos, remove esses perfis ao terminar e simula a IA.
+
+```powershell
+.\.venv\Scripts\python.exe -m alembic check
+.\.venv\Scripts\python.exe dev\test_mariadb.py
 ```
 
 Testes de integração com provedores:
@@ -238,9 +291,13 @@ src/embeddings.py      embeddings e similaridade
 src/retrieval.py       índice e top-k
 src/prompts.py         prompts v1 e v2
 src/agent.py           roteamento das ações do assistente
-src/memory.py          memória temporária da conversa
+src/memory.py          histórico do chat e preferências por perfil
+src/database.py        conexão e modelos SQLAlchemy
+compose.yaml           serviço MariaDB local
+migrations/            versões do esquema do banco (Alembic)
 src/schemas_agent.py   validação da intenção e do plano de estudo
-config/estilos_explicacao.json estilos e catálogo de ações
+config/estilos_explicacao.json estilos de explicação
+config/funcoes.json    catálogo de ações e parâmetros aceitos
 src/llm.py             clientes e chamadas aos provedores
 src/geracao.py         geração, retry e validação
 src/validate.py        checagens determinísticas
@@ -253,7 +310,7 @@ docs/                  documentação completa e roteiro da apresentação
 
 ## Limitações
 
-- A memória do assistente é temporária; conversas e preferências não são salvas após o fim da sessão.
+- Os perfis são locais e não há autenticação individual.
 - O assistente não envia e-mails; os planos e atividades podem ser copiados da interface.
 
 - PDFs digitalizados (imagem) não funcionam; é preciso texto selecionável.
@@ -261,8 +318,8 @@ docs/                  documentação completa e roteiro da apresentação
 - Modelos gratuitos podem ter latência variável e limites de uso.
 - A qualidade das questões depende do material e do modelo escolhido.
 - O app não edita questões na interface; a saída é exportável em JSON e Markdown.
-- Não há banco de dados, histórico entre sessões nem cache persistente de embeddings.
-- A demo roda na máquina da equipe; não há deploy em nuvem nem Docker.
+- O histórico de notas dos simulados e o índice de embeddings ainda não são persistidos.
+- A demonstração roda localmente. O Docker é opcional para o banco de dados.
 - O projeto não usa juiz LLM para avaliar as questões; as checagens são determinísticas e focadas em formato, evidência e página.
 
 ## Escopo acadêmico

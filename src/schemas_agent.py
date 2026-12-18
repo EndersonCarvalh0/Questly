@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 Acao = Literal[
@@ -12,9 +12,28 @@ Acao = Literal[
     "plano_estudo",
 ]
 Estilo = Literal["simples", "passo_a_passo", "analogia"]
+MAX_ACOES = 6
+
+
+class Ferramenta(BaseModel):
+    nome: str = Field(min_length=1)
+    descricao: str = Field(min_length=1)
+    parametros: list[Literal["consulta", "quantidade", "estilo", "dias", "minutos_por_dia", "objetivo"]]
+
+
+class PadraoExplicacao(BaseModel):
+    nome: str = Field(min_length=1)
+    instrucao: str = Field(min_length=1)
+
+
+class Configuracao(BaseModel):
+    estilos: dict[Estilo, PadraoExplicacao]
+    acoes: dict[Acao, Ferramenta]
 
 
 class Intencao(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     acao: Acao
     consulta: str = Field(default="", description="Tema a recuperar no material")
     quantidade: int = Field(default=5, ge=1, le=10)
@@ -33,23 +52,17 @@ class Intencao(BaseModel):
     def quantidade_padrao_se_nula(cls, valor):
         return 5 if valor is None else valor
 
-    @field_validator("dias", mode="before")
+    @field_validator("dias", "minutos_por_dia", mode="before")
     @classmethod
-    def dias_padrao_se_invalido(cls, valor):
-        try:
-            numero = int(valor)
-        except (TypeError, ValueError):
-            return None
-        return numero if 1 <= numero <= 365 else None
+    def disponibilidade_opcional(cls, valor):
+        # Alguns modelos usam zero para um campo que o aluno não informou.
+        return None if valor in (0, "0", "") else valor
 
-    @field_validator("minutos_por_dia", mode="before")
-    @classmethod
-    def minutos_padrao_se_invalido(cls, valor):
-        try:
-            numero = int(valor)
-        except (TypeError, ValueError):
-            return None
-        return numero if 5 <= numero <= 600 else None
+
+class Planejamento(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    acoes: list[Intencao] = Field(min_length=1, max_length=MAX_ACOES)
 
 
 class EtapaPlano(BaseModel):
@@ -62,3 +75,15 @@ class EtapaPlano(BaseModel):
 class PlanoEstudo(BaseModel):
     objetivo: str = Field(min_length=3)
     etapas: list[EtapaPlano] = Field(min_length=1)
+
+    def validar_disponibilidade(self, dias: int, minutos_por_dia: int) -> None:
+        totais: dict[int, int] = {}
+        for etapa in self.etapas:
+            if etapa.dia > dias:
+                raise ValueError(f"O dia {etapa.dia} ultrapassa o prazo de {dias} dia(s).")
+            totais[etapa.dia] = totais.get(etapa.dia, 0) + etapa.duracao_minutos
+            if totais[etapa.dia] > minutos_por_dia:
+                raise ValueError(
+                    f"O dia {etapa.dia} soma {totais[etapa.dia]} min e o limite é "
+                    f"{minutos_por_dia} min."
+                )

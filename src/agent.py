@@ -1,140 +1,140 @@
 """Roteamento controlado das ações do assistente de estudos."""
 
 import json
+import re
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
+from typing import get_args
 
+from openai import OpenAIError
 from pydantic import ValidationError
 
 from src.geracao import gerar_questoes
 from src.llm import chat, extrair_json
 from src.prompts import montar_contexto
 from src.retrieval import Trecho
-from src.schemas_agent import Intencao, PlanoEstudo
-
-CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "estilos_explicacao.json"
-ACOES = (
-    "pergunta",
-    "visao_geral",
-    "questoes",
-    "resumo",
-    "flashcards",
-    "plano_estudo",
+from src.schemas_agent import (
+    MAX_ACOES, Acao, Configuracao, Estilo, Intencao, Planejamento, PlanoEstudo,
 )
+
+CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 
 
 def carregar_configuracao() -> dict:
-    with CONFIG_PATH.open("r", encoding="utf-8") as arquivo:
-        config = json.load(arquivo)
-    if not isinstance(config.get("estilos"), dict) or not isinstance(config.get("acoes"), dict):
-        raise ValueError("A configuração de estilos e ações está incompleta.")
-    return config
-
-
-def _json_da_resposta(texto: str) -> dict:
-    try:
-        return extrair_json(texto)
-    except (ValueError, json.JSONDecodeError):
-        # Alguns modelos incluem texto ao redor do JSON; tenta recuperar o objeto.
-        inicio, fim = texto.find("{"), texto.rfind("}")
-        if inicio < 0 or fim < inicio:
-            raise ValueError("O modelo não retornou um objeto JSON válido.")
-        return json.loads(texto[inicio : fim + 1])
+    estilos = json.loads((CONFIG_DIR / "estilos_explicacao.json").read_text(encoding="utf-8"))
+    funcoes = json.loads((CONFIG_DIR / "funcoes.json").read_text(encoding="utf-8"))
+    config = Configuracao(estilos=estilos["estilos"], acoes=funcoes["acoes"])
+    if set(config.acoes) != set(get_args(Acao)) or set(config.estilos) != set(get_args(Estilo)):
+        raise ValueError("Faltam ações ou estilos na configuração do assistente.")
+    return config.model_dump()
 
 
 def _pedido_de_visao_geral(mensagem: str) -> bool:
+    # Só dispense o planejador quando o pedido inteiro for uma consulta simples.
     texto = unicodedata.normalize("NFKD", mensagem.lower())
-    texto = "".join(caractere for caractere in texto if not unicodedata.combining(caractere))
-    expressoes = (
-        "do que se trata",
-        "sobre o que e",
-        "do que fala",
-        "visao geral",
-        "conteudo do arquivo",
-        "conteudo desse arquivo",
-        "conteudo deste arquivo",
-        "conteudo do pdf",
-        "conteudo desse pdf",
-        "conteudo deste pdf",
-        "resumo do arquivo",
-        "resuma o arquivo",
-        "explique esse arquivo",
-        "explique o arquivo",
-        "explique esse pdf",
-        "explique o pdf",
-    )
-    return any(expressao in texto for expressao in expressoes)
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    return re.fullmatch(
+        r"(?:(?:do que (?:se trata|fala|trata)|sobre o que e|explique) (?:o|esse|este)"
+        r"|(?:qual e o )?(?:conteudo|visao geral) (?:do|desse|deste)) (?:arquivo|pdf)",
+        texto.strip(" .?!"),
+    ) is not None
 
 
-def identificar_intencao(mensagem: str, historico: list[dict], modelo: str, provedor: str) -> Intencao:
-    config = carregar_configuracao()
-    acoes_disponiveis = "\n".join(
-        f"- {nome}: {descricao}"
-        for nome, descricao in config["acoes"].items()
-        if nome in ACOES
-    )
-    ultimas = historico[-6:]
-    contexto_historico = "\n".join(
-        f"{item['role']}: {item['content']}" for item in ultimas
-        if item.get("role") in ("user", "assistant")
+def planejar_acoes(
+    mensagem: str, historico: list[dict], modelo: str, provedor: str, config: dict,
+) -> list[Intencao]:
+    if _pedido_de_visao_geral(mensagem):
+        return [Intencao(acao="visao_geral")]
+
+    catalogo = json.dumps(config["acoes"], ensure_ascii=False)
+    estilos = ", ".join(config["estilos"])
+    sistema = (
+        f"Planeje de 1 a {MAX_ACOES} ações para o pedido atual do estudante. "
+        "Retorne apenas um objeto JSON com a lista acoes, na ordem solicitada. "
+        "Inclua cada tarefa explícita, mesmo quando há mais de uma no pedido. "
+        "Use o histórico somente para resolver referências, sem repetir tarefas antigas. "
+        "Use apenas o campo acao e os parâmetros da função escolhida. "
+        "Escreva uma consulta autossuficiente por tarefa, repetindo o tema quando necessário. "
+        "Para o PDF inteiro, deixe consulta vazia. Preserve quantidades (1 a 10), "
+        "dias (1 a 365), minutos_por_dia (5 a 600) e objetivo informados. "
+        f"Use estilo apenas se solicitado ({estilos}). Omita parâmetros ausentes. "
+        f"Catálogo de funções: {catalogo}\n"
+        'Exemplo para explicar uma dúvida: '
+        '{"acoes":[{"acao":"pergunta","consulta":"Como funciona um teste unitário?"}]}\n'
+        'Exemplo para resumir o PDF e criar 3 cartões: '
+        '{"acoes":[{"acao":"resumo"},{"acao":"flashcards","quantidade":3}]}'
     )
     prompt = [
-        {
-            "role": "system",
-            "content": (
-                "Para pedidos amplos como 'do que se trata este arquivo/PDF?', escolha visao_geral. "
-                "Classifique o pedido para um assistente de estudos usando somente uma "
-                "das ações pré-programadas abaixo:\n"
-                f"{acoes_disponiveis}\n"
-                "Extraia consulta, quantidade (1-10), dias, minutos_por_dia, objetivo e estilo "
-                "(simples, passo_a_passo, analogia, ou null). Use o histórico para resolver "
-                "referências como 'isso' ou 'o tema anterior'. Retorne somente JSON válido."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"HISTÓRICO RECENTE:\n{contexto_historico or '(vazio)'}\n\n"
-                f"PEDIDO ATUAL:\n{mensagem}\n\n"
-                '{"acao":"pergunta","consulta":"tema","quantidade":5,"dias":7,'
-                '"minutos_por_dia":30,"objetivo":"...","estilo":"simples"}'
-            ),
-        },
+        {"role": "system", "content": sistema},
+        *historico,
+        {"role": "user", "content": mensagem},
     ]
-    dados = _json_da_resposta(chat(prompt, temperature=0, modelo=modelo, provedor=provedor))
+    resposta = chat(prompt, temperature=0, modelo=modelo, provedor=provedor)
     try:
-        return Intencao.model_validate(dados)
-    except ValidationError as erro:
-        raise ValueError(f"Não consegui interpretar o pedido: {erro}") from erro
+        dados = extrair_json(resposta)
+        # Aceita também o formato anterior, de uma única ação.
+        if "acao" in dados:
+            dados = {"acoes": [dados]}
+        plano = Planejamento.model_validate(dados)
+        for etapa in plano.acoes:
+            permitidos = config["acoes"][etapa.acao]["parametros"]
+            extras = etapa.model_fields_set.difference(permitidos, {"acao"})
+            if extras:
+                raise ValueError(f"Parâmetros incompatíveis com {etapa.acao}.")
+        return plano.acoes
+    except ValueError as erro:
+        raise ValueError(
+            f"Não consegui organizar as atividades. Tente reformular o pedido "
+            f"com até {MAX_ACOES} ações do assistente."
+        ) from erro
 
 
 def _montar_plano(contexto: str, intencao: Intencao, modelo: str, provedor: str) -> str:
+    dias = intencao.dias or 7
+    minutos = intencao.minutos_por_dia or 30
     prompt = [
         {
             "role": "system",
             "content": (
-                "Monte um plano de estudo realista apenas com os temas do material. "
-                "Retorne somente JSON com objetivo e etapas. Cada etapa deve ter dia, tema, "
-                "duracao_minutos e atividade. Não invente conteúdo fora dos trechos."
+                "Monte um plano de estudo apenas com os temas do material. "
+                "Retorne somente JSON com objetivo e uma lista etapas. Cada etapa deve "
+                "ter dia (começando em 1), tema, duracao_minutos (mínimo 5) e atividade. "
+                "A soma das durações em cada dia deve caber na disponibilidade diária."
             ),
         },
         {
             "role": "user",
             "content": (
-                f"Objetivo: {intencao.objetivo or intencao.consulta}\n"
-                f"Prazo em dias: {intencao.dias or 7}\n"
-                f"Disponibilidade diária em minutos: {intencao.minutos_por_dia or 30}\n"
+                f"Objetivo: {intencao.objetivo or intencao.consulta or 'Revisar o material'}\n"
+                f"Prazo em dias: {dias}\nDisponibilidade diária em minutos: {minutos}\n"
                 f"Material de referência:\n{contexto}"
             ),
         },
     ]
-    dados = _json_da_resposta(chat(prompt, temperature=0.2, modelo=modelo, provedor=provedor))
-    try:
-        plano = PlanoEstudo.model_validate(dados)
-    except ValidationError as erro:
-        raise ValueError(f"O plano gerado não passou pela validação: {erro}") from erro
-    linhas = [f"### Plano de estudo: {plano.objetivo}"]
-    for etapa in plano.etapas:
+    for tentativa in range(2):
+        resposta = chat(prompt, temperature=0.2, modelo=modelo, provedor=provedor)
+        try:
+            plano = PlanoEstudo.model_validate(extrair_json(resposta))
+            plano.validar_disponibilidade(dias, minutos)
+            break
+        except ValueError as erro:
+            motivo = (
+                "Confira o formato JSON e os campos obrigatórios."
+                if isinstance(erro, (ValidationError, json.JSONDecodeError)) else str(erro)
+            )
+            if tentativa:
+                raise ValueError(f"Não consegui validar o plano de estudo. {motivo}") from erro
+            prompt = [
+                *prompt,
+                {"role": "assistant", "content": resposta},
+                {"role": "user", "content": f"Refaça o plano completo em JSON. {motivo}"},
+            ]
+    linhas = [
+        f"**Objetivo** · {plano.objetivo}\n",
+        f"Prazo de {dias} dia(s) · até {minutos} min por dia\n",
+    ]
+    for etapa in sorted(plano.etapas, key=lambda item: item.dia):
         linhas.append(
             f"- **Dia {etapa.dia} — {etapa.tema} ({etapa.duracao_minutos} min):** "
             f"{etapa.atividade}"
@@ -144,11 +144,12 @@ def _montar_plano(contexto: str, intencao: Intencao, modelo: str, provedor: str)
 
 def executar_acao(
     intencao: Intencao,
-    trechos: list,
+    trechos: list[Trecho],
     historico: list[dict],
     estilo: str,
     modelo: str,
     provedor: str,
+    config: dict,
 ) -> tuple[str, list[dict]]:
     if not trechos:
         raise ValueError("Não encontrei trechos relevantes no PDF para este pedido.")
@@ -157,7 +158,7 @@ def executar_acao(
         {
             "pagina": trecho.chunk.faixa_paginas,
             "texto": trecho.chunk.texto,
-            "score": trecho.score if intencao.acao != "visao_geral" else None,
+            "score": trecho.score or None,
         }
         for trecho in trechos
     ]
@@ -186,17 +187,15 @@ def executar_acao(
     if intencao.acao == "plano_estudo":
         return _montar_plano(contexto, intencao, modelo, provedor), fontes
 
-    config = carregar_configuracao()
     estilo_uso = intencao.estilo or estilo
     instrucao = config["estilos"].get(estilo_uso, config["estilos"]["simples"])["instrucao"]
-    historico_recente = [
-        {"role": item["role"], "content": item["content"]}
-        for item in historico[-6:]
-        if item.get("role") in ("user", "assistant")
-    ]
+    tema = intencao.consulta or "os principais temas do PDF"
     if intencao.acao == "visao_geral":
         sistema = (
-            "Voce e um assistente de estudos. Responda em portugues e apresente uma visao fiel do documento inteiro usando todos os trechos, que vieram de diferentes partes do PDF. Explique o assunto e objetivo aparente, os principais conceitos e exemplos, e como se relacionam. Escreva de 2 a 4 paragrafos conectados ou uma lista curta com explicacoes completas. Evite fragmentos repetitivos. Nao deduza informacoes ausentes do material. Cite as paginas nas afirmacoes principais no formato [p. N]. "
+            "Apresente em português uma visão geral do PDF com base nos trechos de "
+            "diferentes partes do documento. Explique objetivos, conceitos, exemplos e "
+            "relações em 2 a 4 parágrafos. Não deduza informações ausentes do material. "
+            "Cite as páginas nas afirmações principais no formato [p. N]. "
             + instrucao
         )
         pedido = "Do que trata este arquivo? Apresente uma visão geral do material."
@@ -209,17 +208,34 @@ def executar_acao(
         pedido = f"Dúvida do estudante: {intencao.consulta}"
     elif intencao.acao == "resumo":
         sistema = "Resuma somente os trechos fornecidos, em tópicos claros. Estilo: " + instrucao
-        pedido = f"Faça um resumo sobre: {intencao.consulta}"
-    else:
+        pedido = f"Faça um resumo sobre: {tema}"
+    elif intencao.acao == "flashcards":
         sistema = (
             "Crie flashcards em português somente com base nos trechos. Formate cada cartão "
-            "como Pergunta: ... / Resposta: ... e inclua referência à página quando disponível."
+            "como Pergunta: ... / Resposta: ... e inclua referência à página quando disponível. "
+            + instrucao
         )
-        pedido = f"Crie até {intencao.quantidade} flashcards sobre: {intencao.consulta}"
-    mensagens = [{"role": "system", "content": sistema}, *historico_recente]
+        pedido = f"Crie até {intencao.quantidade} flashcards sobre: {tema}"
+    else:
+        raise ValueError("Ação não reconhecida pelo assistente.")
+    mensagens = [{"role": "system", "content": sistema}, *historico[-6:]]
     mensagens.append({"role": "user", "content": f"{pedido}\n\nTRECHOS DO PDF:\n{contexto}"})
     resposta = chat(mensagens, temperature=0.2, modelo=modelo, provedor=provedor)
     return resposta, fontes
+
+
+def _buscar_trechos(indice, etapa: Intencao) -> list[Trecho]:
+    chunks = indice.chunks
+    if not chunks:
+        return []
+    consulta = etapa.consulta or etapa.objetivo
+    if etapa.acao == "visao_geral" or not consulta:
+        # Uma tarefa sobre o documento inteiro precisa cobrir início, meio e fim.
+        limite = min(10, len(chunks))
+        passo = (len(chunks) - 1) / max(1, limite - 1)
+        return [Trecho(chunk=chunks[round(i * passo)], score=0.0) for i in range(limite)]
+    top_k = 5 if etapa.acao in ("questoes", "flashcards") else 7
+    return indice.buscar(consulta, top_k=min(top_k, len(chunks)))
 
 
 def processar_mensagem(
@@ -229,29 +245,53 @@ def processar_mensagem(
     estilo: str,
     modelo: str,
     provedor: str,
+    progresso: Callable[[int, int, str], None] | None = None,
 ) -> tuple[str, str, list[dict]]:
-    if _pedido_de_visao_geral(mensagem):
-        intencao = Intencao(acao="visao_geral", consulta=mensagem)
-    else:
-        intencao = identificar_intencao(mensagem, historico, modelo, provedor)
-    if intencao.acao == "visao_geral":
-        chunks = indice.chunks
-        limite = min(10, len(chunks))
-        if limite == 1:
-            indices = [0]
-        else:
-            indices = sorted(
-                {round(i * (len(chunks) - 1) / (limite - 1)) for i in range(limite)}
+    config = carregar_configuracao()
+    contexto = [
+        {"role": item["role"], "content": item["content"]}
+        for item in historico[-6:]
+        if item.get("role") in ("user", "assistant") and not item.get("erro")
+    ]
+    etapas = planejar_acoes(mensagem, contexto, modelo, provedor, config)
+    blocos = []
+    fontes_unicas = {}
+    for numero, etapa in enumerate(etapas, start=1):
+        nome = config["acoes"][etapa.acao]["nome"]
+        if progresso:
+            progresso(numero, len(etapas), nome)
+        if etapa.acao == "pergunta" and not etapa.consulta:
+            etapa.consulta = mensagem
+        try:
+            trechos = _buscar_trechos(indice, etapa)
+            resposta, fontes = executar_acao(
+                etapa, trechos, contexto, estilo, modelo, provedor, config
             )
-        trechos = [Trecho(chunk=chunks[i], score=0.0) for i in indices]
-    elif intencao.acao == "plano_estudo":
-        consulta = intencao.consulta or intencao.objetivo or mensagem
-        trechos = indice.buscar(consulta, top_k=min(7, len(indice.chunks)))
-    else:
-        consulta = intencao.consulta or mensagem
-        top_k = 7 if intencao.acao in ("pergunta", "resumo") else 5
-        trechos = indice.buscar(consulta, top_k=min(top_k, len(indice.chunks)))
-    resposta, fontes = executar_acao(
-        intencao, trechos, historico, estilo, modelo, provedor
-    )
-    return intencao.acao, resposta, fontes
+        except ValueError as erro:
+            if len(etapas) == 1:
+                raise
+            blocos.append(f"### {numero}. {nome}\n\nNão consegui concluir esta etapa. {erro}")
+            continue
+        except (RuntimeError, OpenAIError):
+            if not blocos:
+                raise
+            # A resposta parcial pode ser persistida. Não grave erros brutos do provedor.
+            blocos.append(f"### {numero}. {nome}\n\nPedido interrompido por falha no provedor.")
+            break
+
+        if len(etapas) == 1:
+            return etapa.acao, resposta, fontes
+
+        blocos.append(f"### {numero}. {nome}\n\n{resposta}")
+        # As próximas atividades podem se referir ao conteúdo que acabamos de gerar.
+        contexto.extend([
+            {"role": "user", "content": f"{nome} — {etapa.consulta or 'PDF inteiro'}"},
+            {"role": "assistant", "content": resposta},
+        ])
+        for fonte in fontes:
+            chave = (fonte["pagina"], fonte["texto"])
+            registro = fontes_unicas.setdefault(chave, {**fonte, "etapas": []})
+            if registro["score"] != fonte["score"]:
+                registro["score"] = None
+            registro["etapas"].append(numero)
+    return "multiplas", "\n\n---\n\n".join(blocos), list(fontes_unicas.values())
