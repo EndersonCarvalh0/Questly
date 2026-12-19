@@ -11,7 +11,7 @@ from openai import OpenAIError
 from pydantic import ValidationError
 
 from src.geracao import gerar_questoes
-from src.llm import chat, extrair_json
+from src.llm import LLMConexaoError, chat, extrair_json
 from src.prompts import montar_contexto
 from src.retrieval import Trecho
 from src.schemas_agent import (
@@ -171,18 +171,32 @@ def executar_acao(
             provedor=provedor,
         )
         if not resultado.questoes:
+            if resultado.erro:
+                raise LLMConexaoError(resultado.erro)
             raise ValueError("Não foi possível gerar questões válidas com os trechos encontrados.")
-        linhas = [f"Gerei {len(resultado.questoes)} questão(ões):"]
+        linhas = [f"Gerei {len(resultado.questoes)} questão(ões):\n"]
+        if resultado.erro:
+            linhas.append(
+                f"\nA geração foi interrompida: {resultado.erro} "
+                "As questões já concluídas foram mantidas."
+            )
+        elif resultado.descartadas:
+            linhas.append(
+                f"\n{resultado.descartadas} questão(ões) não passaram na validação."
+            )
         for indice, questao in enumerate(resultado.questoes, start=1):
             linhas.extend(
                 [
-                    f"\n**{indice}. {questao.enunciado}**",
-                    *[f"{'✅' if pos == questao.correta else '▫️'} {opcao}" for pos, opcao in enumerate(questao.alternativas)],
-                    f"Resposta: **{questao.letra_correta}** — {questao.justificativa}",
-                    f"Fonte: p. {questao.pagina} — “{questao.evidencia}”",
+                    f"**{indice}. {questao.enunciado}**",
+                    *[
+                        f"{'ABCD'[pos]}) {opcao}"
+                        for pos, opcao in enumerate(questao.alternativas)
+                    ],
+                    "",
                 ]
             )
-        return "\n".join(linhas), fontes
+        linhas.append("Peça o gabarito quando quiser conferir as respostas.")
+        return "\n".join(linhas), []
 
     if intencao.acao == "plano_estudo":
         return _montar_plano(contexto, intencao, modelo, provedor), fontes
@@ -272,11 +286,15 @@ def processar_mensagem(
                 raise
             blocos.append(f"### {numero}. {nome}\n\nNão consegui concluir esta etapa. {erro}")
             continue
-        except (RuntimeError, OpenAIError):
+        except (RuntimeError, OpenAIError) as erro:
             if not blocos:
                 raise
             # A resposta parcial pode ser persistida. Não grave erros brutos do provedor.
-            blocos.append(f"### {numero}. {nome}\n\nPedido interrompido por falha no provedor.")
+            if isinstance(erro, LLMConexaoError):
+                motivo = str(erro)
+            else:
+                motivo = "Pedido interrompido por falha no provedor."
+            blocos.append(f"### {numero}. {nome}\n\n{motivo}")
             break
 
         if len(etapas) == 1:

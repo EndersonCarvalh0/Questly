@@ -5,9 +5,15 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, ".")
 
-from src.agent import _pedido_de_visao_geral, carregar_configuracao, processar_mensagem
+from src.agent import (
+    _pedido_de_visao_geral,
+    carregar_configuracao,
+    executar_acao,
+    processar_mensagem,
+)
 from src.chunking import Chunk
 from src.retrieval import Trecho
+from src.schema import Questao
 from src.schemas_agent import MAX_ACOES, Intencao
 
 
@@ -80,6 +86,48 @@ def testar_configuracao_de_acoes_e_estilos():
     assert "visao_geral" in config["acoes"]
     assert "simples" in config["estilos"]
     assert "quantidade" in config["acoes"]["flashcards"]["parametros"]
+
+
+def testar_questoes_no_chat_sem_gabarito():
+    chunk = Chunk("A clorofila absorve luz solar nos cloroplastos.", [3], 10)
+    questao = Questao(
+        enunciado="Qual é a função da clorofila na fotossíntese?",
+        alternativas=[
+            "Armazenar água",
+            "Absorver energia luminosa",
+            "Produzir sais minerais",
+            "Transportar oxigênio",
+        ],
+        correta=1,
+        justificativa="A clorofila absorve a luz solar.",
+        evidencia="A clorofila absorve luz solar",
+        pagina=3,
+    )
+    segunda = questao.model_copy(
+        update={"enunciado": "Em qual organela ocorre a fotossíntese?"}
+    )
+    resultado = SimpleNamespace(
+        questoes=[questao, segunda], descartadas=0, erro=None
+    )
+    with patch("src.agent.gerar_questoes", return_value=resultado):
+        resposta, fontes = executar_acao(
+            Intencao(acao="questoes", quantidade=2),
+            [Trecho(chunk, 0.9)],
+            [],
+            "simples",
+            "modelo-teste",
+            "nvidia",
+            carregar_configuracao(),
+        )
+
+    assert "**1. Qual é a função" in resposta
+    assert "**2. Em qual organela" in resposta
+    assert "A) Armazenar água" in resposta and "B) Absorver energia luminosa" in resposta
+    assert "Resposta:" not in resposta
+    assert "Justificativa:" not in resposta
+    assert "evidência" not in resposta.lower()
+    assert "Fonte:" not in resposta and "✅" not in resposta
+    assert fontes == []
 
 
 def executar_pedido(respostas, progresso=None):
@@ -179,6 +227,7 @@ def main():
     testar_identificacao_de_visao_geral()
     testar_visao_geral_amostra_o_documento()
     testar_configuracao_de_acoes_e_estilos()
+    testar_questoes_no_chat_sem_gabarito()
     testar_pedido_composto()
     testar_validacao_antes_de_executar()
     testar_limites_e_nova_tentativa()

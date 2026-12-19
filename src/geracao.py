@@ -1,11 +1,12 @@
 from dataclasses import dataclass, field
 import random
+import re
 from threading import Event
 
 from pydantic import ValidationError
 
 from src.chunking import Chunk
-from src.llm import chat, extrair_json
+from src.llm import LLMConexaoError, chat, extrair_json
 from src.prompts import montar_contexto, prompt_v1, prompt_v2
 from src.schema import Questao
 from src.validate import evidencia_no_contexto, pagina_da_evidencia
@@ -19,6 +20,14 @@ CHECAGEM_JSON = "Formato JSON"
 CHECAGEM_ESTRUTURA = "Estrutura, alternativas e índice"
 CHECAGEM_EVIDENCIA = "Evidência no contexto"
 CHECAGEM_PAGINA = "Página da evidência"
+
+_REFERENCIA_ORIGEM = re.compile(
+    r"\b(?:p[aá]gina(?:s)?\s*\d*|p\.\s*\d+|"
+    r"de acordo com\s+(?:o\s+)?(?:texto|material|arquivo|pdf)|"
+    r"segundo\s+(?:o\s+)?(?:texto|material|arquivo|pdf)|"
+    r"com base\s+no\s+(?:texto|material|arquivo|pdf))\b",
+    re.IGNORECASE,
+)
 
 
 def _limite_de_uso(erro: Exception) -> bool:
@@ -96,6 +105,7 @@ class Resultado:
     logs: list[str] = field(default_factory=list)
     cancelado: bool = False
     checagens: list[Checagem] = field(default_factory=list)
+    erro: str | None = None
 
 
 def _gerar_uma(
@@ -136,6 +146,15 @@ def _gerar_uma(
         bruto = chat(
             mensagens, temperature=temperatura, modelo=modelo, provedor=provedor
         )
+    except LLMConexaoError:
+        registrar(CHECAGEM_LLM, "falhou", "falha de conexão com o provedor")
+        pular(
+            CHECAGEM_JSON,
+            CHECAGEM_ESTRUTURA,
+            CHECAGEM_EVIDENCIA,
+            CHECAGEM_PAGINA,
+        )
+        raise
     except Exception as e:
         if _erro_configuracao(e):
             raise
@@ -168,6 +187,17 @@ def _gerar_uma(
         registrar(CHECAGEM_ESTRUTURA, "falhou", "campos ou alternativas inválidas")
         pular(CHECAGEM_EVIDENCIA, CHECAGEM_PAGINA)
         return None, f"JSON inválido: {e}"
+    if _REFERENCIA_ORIGEM.search(questao.enunciado):
+        registrar(
+            CHECAGEM_ESTRUTURA,
+            "falhou",
+            "enunciado menciona página ou material; fazer pergunta direta",
+        )
+        pular(CHECAGEM_EVIDENCIA, CHECAGEM_PAGINA)
+        return None, (
+            "o enunciado menciona a página ou a fonte; reescreva como uma pergunta "
+            "direta, sem indicar de onde veio a informação"
+        )
     registrar(CHECAGEM_ESTRUTURA, "ok")
     if not evidencia_no_contexto(questao, contexto):
         registrar(CHECAGEM_EVIDENCIA, "falhou", "trecho não encontrado no contexto")
@@ -195,7 +225,7 @@ def gerar_questoes(
     n: int,
     versao: str = "v2",
     temperatura: float = 0.2,
-    tentativas: int = 2,
+    tentativas: int = 3,
     modelo: str | None = None,
     progresso=None,
     provedor: str | None = None,
@@ -220,17 +250,26 @@ def gerar_questoes(
         feedback = None
         for t in range(tentativas):
             checagens_tentativa: list[tuple[str, str, str]] = []
-            questao, motivo = _gerar_uma(
-                contexto,
-                versao,
-                temperatura,
-                evita,
-                modelo,
-                feedback,
-                provedor,
-                trechos,
-                checagens_tentativa,
-            )
+            try:
+                questao, motivo = _gerar_uma(
+                    contexto,
+                    versao,
+                    temperatura,
+                    evita,
+                    modelo,
+                    feedback,
+                    provedor,
+                    trechos,
+                    checagens_tentativa,
+                )
+            except LLMConexaoError as erro:
+                res.erro = str(erro)
+                for titulo, status, detalhe in checagens_tentativa:
+                    res.checagens.append(
+                        Checagem(i + 1, t + 1, titulo, status, detalhe)
+                    )
+                res.logs.append(f"Q{i+1} tentativa {t+1}: conexão interrompida")
+                break
             for titulo, status, detalhe in checagens_tentativa:
                 res.checagens.append(
                     Checagem(i + 1, t + 1, titulo, status, detalhe)
@@ -254,10 +293,12 @@ def gerar_questoes(
             )
             res.questoes.append(questao)
             evita.append(questao.enunciado)
-        else:
+        elif not res.erro:
             res.descartadas += 1
         if cancelar and cancelar.is_set():
             res.cancelado = True
+            break
+        if res.erro:
             break
 
     return res

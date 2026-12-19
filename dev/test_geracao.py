@@ -113,6 +113,29 @@ def testar_checagens_evidencia() -> None:
     assert status[geracao.CHECAGEM_PAGINA] == "nao_executado"
 
 
+def testar_enunciado_sem_referencia_a_pagina() -> None:
+    invalida = dict(
+        QUESTAO,
+        enunciado="Na página 2 do material, onde fica a clorofila que absorve a luz?",
+    )
+    original = geracao.chat
+    geracao.chat = lambda *args, **kwargs: json.dumps(invalida, ensure_ascii=False)
+    try:
+        questao, motivo = geracao._gerar_uma(
+            CONTEXTO,
+            "v2",
+            0.2,
+            [],
+            provedor="nvidia",
+            trechos=[CHUNK],
+        )
+    finally:
+        geracao.chat = original
+
+    assert questao is None
+    assert "pergunta direta" in motivo
+
+
 def testar_checagens_em_gerar_questoes() -> None:
     def chat_fake(*args, **kwargs):
         return json.dumps(QUESTAO, ensure_ascii=False)
@@ -163,6 +186,50 @@ def testar_checagens_em_retry() -> None:
     assert segunda[geracao.CHECAGEM_PAGINA] == "corrigida"
 
 
+def testar_terceira_tentativa_de_validacao() -> None:
+    respostas = iter(["sem JSON", "ainda sem JSON", json.dumps(QUESTAO, ensure_ascii=False)])
+
+    def chat_fake(*args, **kwargs):
+        chat_fake.ultimo_usage = {}
+        return next(respostas)
+
+    chat_fake.ultimo_usage = {}
+    original = geracao.chat
+    geracao.chat = chat_fake
+    try:
+        res = geracao.gerar_questoes([CHUNK], 1, provedor="nvidia")
+    finally:
+        geracao.chat = original
+
+    assert len(res.questoes) == 1
+    assert any(c.tentativa == 3 and c.titulo == geracao.CHECAGEM_JSON for c in res.checagens)
+
+
+def testar_conexao_nao_conta_como_questao_descartada() -> None:
+    chamadas = 0
+
+    def chat_fake(*args, **kwargs):
+        nonlocal chamadas
+        chamadas += 1
+        chat_fake.ultimo_usage = {}
+        if chamadas == 2:
+            raise geracao.LLMConexaoError("Conexão temporariamente indisponível.")
+        return json.dumps(QUESTAO, ensure_ascii=False)
+
+    chat_fake.ultimo_usage = {}
+    original = geracao.chat
+    geracao.chat = chat_fake
+    try:
+        res = geracao.gerar_questoes([CHUNK], 3, provedor="nvidia")
+    finally:
+        geracao.chat = original
+
+    assert len(res.questoes) == 1
+    assert res.descartadas == 0
+    assert "temporariamente indisponível" in res.erro
+    assert chamadas == 2
+
+
 def testar_erro_fatal() -> None:
     original = geracao.chat
 
@@ -203,8 +270,11 @@ def main() -> None:
     testar_pagina_corrigida()
     testar_checagens_json_invalido()
     testar_checagens_evidencia()
+    testar_enunciado_sem_referencia_a_pagina()
     testar_checagens_em_gerar_questoes()
     testar_checagens_em_retry()
+    testar_terceira_tentativa_de_validacao()
+    testar_conexao_nao_conta_como_questao_descartada()
     testar_erro_fatal()
     testar_limite_429()
     print("[OK] geração, página, checagens e erros fatais")

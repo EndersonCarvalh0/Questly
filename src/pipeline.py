@@ -26,6 +26,7 @@ class Simulado:
     duracao: float = 0.0
     checagens: list[Checagem] = field(default_factory=list)
     indice: Indice | None = None
+    erro_geracao: str | None = None
 
     @property
     def n_chunks(self) -> int:
@@ -146,4 +147,5 @@ def gerar_simulado(
         duracao=time.perf_counter() - inicio,
         checagens=res.checagens,
         indice=indice,
+        erro_geracao=getattr(res, "erro", None),
     )

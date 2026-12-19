@@ -6,7 +6,7 @@ import urllib.request
 from functools import lru_cache
 
 from dotenv import load_dotenv
-from openai import APIConnectionError, OpenAI
+from openai import APIConnectionError, APITimeoutError, OpenAI
 
 from src.providers import obter_provedor
 
@@ -24,6 +24,10 @@ _EXCLUIR = (
     "reward", "code", "video-detector", "parse", "diffusion",
     "recurrentgemma", "starcoder", "riva-translate",
 )
+
+
+class LLMConexaoError(RuntimeError):
+    """Falha transitória ao alcançar o provedor de linguagem."""
 
 
 @lru_cache(maxsize=16)
@@ -198,18 +202,30 @@ def chat(
             temperature=temperature,
             **_parametros_extras(modelo_uso, provedor),
         )
+    except APITimeoutError as e:
+        nome = obter_provedor(provedor or "nvidia").nome
+        raise LLMConexaoError(
+            f"A chamada ao {nome} usando o modelo {modelo_uso} excedeu o tempo "
+            "limite de resposta. O provedor não concluiu a geração; tente novamente "
+            "mais tarde ou escolha outro provedor."
+        ) from e
     except APIConnectionError as e:
         if usa_ollama_local(provedor):
             if ollama_disponivel():
-                raise RuntimeError(
+                raise LLMConexaoError(
                     "Não consegui conectar ao Ollama em http://localhost:11434. "
                     "Verifique se o servidor está em execução e se o modelo foi baixado."
                 ) from e
-            raise RuntimeError(
+            raise LLMConexaoError(
                 "LLM_API_KEY não configurada e o Ollama não está disponível. "
                 "Configure a chave da NVIDIA no .env ou escolha outro provedor."
             ) from e
-        raise
+        nome = obter_provedor(provedor or "nvidia").nome
+        raise LLMConexaoError(
+            f"Não consegui conectar ao {nome} usando o modelo {modelo_uso}. "
+            "Confira sua internet e tente novamente; "
+            "se o problema continuar, o provedor pode estar instável."
+        ) from e
     usage = resp.usage
     if usage:
         chat.ultimo_usage = {
