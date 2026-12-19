@@ -1,6 +1,6 @@
 # QuestIA
 
-Na aba **Assistente**, converse com o PDF, peça questões, resumos, flashcards ou planos de estudo. Com o MariaDB configurado, reenvie o mesmo PDF para retomar a conversa em outra sessão.
+Na aba **Estudar**, envie um PDF e converse com o material: peça explicações, questões, resumos, flashcards ou planos de estudo. A mesma página também mantém um simulado interativo com correção. Com o MariaDB configurado, reenvie o mesmo PDF para retomar a conversa em outra sessão.
 
 Gerador e avaliador de questões de múltipla escolha a partir de um PDF de aula. O app extrai o texto, recupera os trechos mais relevantes com RAG e usa um LLM para criar um simulado com gabarito, justificativa, evidência e página de origem.
 
@@ -10,20 +10,20 @@ O foco é a rastreabilidade: cada questão deve estar sustentada por um trecho r
 
 1. Recebe um PDF com texto selecionável.
 2. Extrai o texto página a página.
-3. Permite, de forma opcional, filtrar um intervalo de páginas (por padrão, usa o PDF inteiro).
+3. Reúne o chat e o simulado interativo na página **Estudar**; o simulado pode filtrar um intervalo de páginas.
 4. Divide o material em chunks que respeitam o limite de tokens do modelo de embeddings.
-5. Gera embeddings locais e recupera os trechos mais relevantes para o assunto informado (ou os mais centrais, quando não há assunto).
+5. Gera embeddings locais e recupera os trechos mais relevantes ao pedido feito no chat (ou os mais centrais para o PDF inteiro).
 6. Monta um prompt com os trechos recuperados e pede uma questão por vez ao LLM.
 7. Valida a resposta de forma determinística: JSON, alternativas, evidência no contexto e página real do trecho.
-8. Mostra o simulado, corrige as respostas e exporta em JSON ou Markdown.
+8. Permite pedir atividades em linguagem natural no chat e também responder um simulado interativo, com nota e exportação em JSON ou Markdown.
 9. Permite interromper a geração após a questão atual e mostra o tempo do pipeline na aba **Como funcionou**.
 10. Mostra na aba **Como funcionou** os testes executados em cada tentativa, com título e status detalhado.
 11. Permite combinar atividades em uma mensagem. O assistente seleciona ações de `config/funcoes.json` e usa os estilos de `config/estilos_explicacao.json`.
 
 ### Detalhes da geração
 
-- **Assunto (opcional):** direciona a busca semântica dentro do material selecionado, sem restringir páginas.
-- **Retry por questão:** até 2 tentativas, e a segunda recebe o motivo da rejeição da primeira.
+- **Pedidos pelo chat:** informe o tema e a atividade na mesma mensagem, por exemplo: “Explique fotossíntese e crie três questões sobre o tema”.
+- **Retry por questão:** até 3 tentativas; cada nova tentativa recebe o motivo da rejeição anterior.
 - **Descarte:** questões que continuam inválidas são descartadas e o app informa quantas foram.
 - **Embaralhamento:** as alternativas são embaralhadas após a validação, com distribuição equilibrada da posição da correta, para reduzir o viés de posição do modelo.
 - **Correção de página:** a página informada pelo modelo é substituída pela página real do chunk que contém a evidência.
@@ -172,7 +172,7 @@ Tratamento de erros: 401, 403 e 404 são fatais e explicados ao usuário. Se um 
 
 ## Executar
 
-Na aba **Simulado**, envie um PDF. Na aba **Assistente**, escreva pedidos em linguagem natural para consultar o material, gerar questões, resumos, flashcards ou planos de estudo.
+Na página **Estudar**, envie um PDF e use o chat para consultar o material, pedir explicações, gerar questões, resumos, flashcards ou planos de estudo. Abra **Simulado interativo com correção** na mesma página para responder um teste e ver sua nota.
 
 Pedidos amplos como “do que se trata este arquivo?” geram uma visão geral baseada em trechos distribuídos pelo PDF, com referências às páginas.
 

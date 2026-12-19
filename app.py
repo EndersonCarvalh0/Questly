@@ -396,8 +396,8 @@ def _finalizar_geracao(sim, pdf_id=None):
     st.session_state.provedor_usado = sim.provedor
     st.session_state.duracao = sim.duracao
     st.session_state.cancelado = sim.cancelado
-    st.session_state.erro_geracao = None
     st.session_state.descartadas = sim.descartadas
+    st.session_state.erro_geracao = sim.erro_geracao
     st.session_state.falhas = [
         linha for linha in sim.logs if ": ok" not in linha
     ]
@@ -496,12 +496,7 @@ def _painel_geracao():
         st.info("Parando após a questão atual...")
 
 
-def aba_simulado():
-    arquivo = st.file_uploader("Envie um PDF de aula (texto selecionável)", type="pdf")
-    total_paginas, erro_pdf = _preparar_pdf(arquivo)
-    if erro_pdf:
-        st.error(erro_pdf)
-
+def aba_simulado(arquivo, total_paginas, erro_pdf):
     pagina_inicio = None
     pagina_fim = None
     filtro_ativo = False
@@ -511,84 +506,9 @@ def aba_simulado():
             total_paginas, st.session_state.pdf_id
         )
 
-    tema = st.text_input("Assunto (opcional)", placeholder="ex.: fotossíntese")
-
-    provedores = provedores_para_ui()
-    if not provedores:
-        st.error("Nenhum provedor disponível. Configure uma chave no .env.")
-        return
-
-    inicial = provedor_inicial()
-    if inicial not in provedores:
-        inicial = provedores[0]
-    col_p, col_lim = st.columns([3, 1])
-    provedor = col_p.selectbox(
-        "Provedor",
-        provedores,
-        index=provedores.index(inicial),
-        format_func=rotulo_provedor,
-    )
-    col_lim.caption(PROVEDORES[provedor].limite)
-    if PROVEDORES[provedor].experimental:
-        st.caption(
-            "Provedor experimental: use a NVIDIA como caminho principal da demo."
-        )
-    if provedor == "ollama" and not ollama_disponivel():
-        st.caption("Ollama não detectado. Instale-o ou escolha outro provedor.")
-
-    modo_ollama = provedor == "ollama" or (
-        provedor == "nvidia" and usa_ollama_local("nvidia") and ollama_disponivel()
-    )
-    catalogo_ativo = bool(
-        st.session_state.catalogo_provedor == provedor
-        and st.session_state.catalogo
-        and not modo_ollama
-    )
-    opcoes = (
-        st.session_state.catalogo
-        if catalogo_ativo
-        else modelos_do_provedor(provedor)
-    )
-    try:
-        padrao = get_modelo(provedor)
-    except Exception as e:
-        padrao = opcoes[0] if opcoes else ""
-        st.warning(str(e))
-    if padrao and padrao not in opcoes:
-        opcoes = [padrao] + opcoes
-    if catalogo_ativo:
-        st.caption(
-            "Catálogo completo da API; alguns modelos podem não estar liberados."
-        )
-    col_m, col_b = st.columns([3, 1])
-    modelo = col_m.selectbox(
-        "Modelo",
-        opcoes,
-        index=opcoes.index(padrao) if padrao in opcoes else 0,
-        format_func=lambda m: rotulo_modelo(provedor, m),
-    )
-    rotulo_catalogo = (
-        "Usar modelos conhecidos"
-        if catalogo_ativo
-        else "Carregar catálogo completo"
-    )
-    ajuda_catalogo = (
-        "Volta para a lista de modelos que sabemos que funcionam."
-        if catalogo_ativo
-        else "Busca a lista completa da API; alguns modelos podem falhar."
-    )
-    if col_b.button(rotulo_catalogo, help=ajuda_catalogo):
-        if catalogo_ativo:
-            st.session_state.catalogo = None
-            st.session_state.catalogo_provedor = None
-            st.rerun()
-        try:
-            with st.spinner("Consultando modelos..."):
-                st.session_state.catalogo = listar_modelos_texto(provedor)
-                st.session_state.catalogo_provedor = provedor
-            st.rerun()
-        except Exception as e:
-            st.warning(f"Não consegui carregar o catálogo: {e}")
+    tema = ""
+    provedor = st.session_state.get("chat_provedor") or provedor_inicial()
+    modelo = st.session_state.get("chat_modelo") or get_modelo(provedor)
 
     try:
         get_client(provedor)
@@ -945,6 +865,19 @@ def _controles_historico(memoria: Memoria | None) -> None:
             st.rerun()
 
 
+def aba_estudo():
+    arquivo = st.file_uploader(
+        "Envie um PDF de aula (texto selecionável)", type="pdf", key="pdf_estudo"
+    )
+    total_paginas, erro_pdf = _preparar_pdf(arquivo)
+    if erro_pdf:
+        st.error(erro_pdf)
+    aba_assistente()
+    st.divider()
+    with st.expander("Simulado interativo com correção", expanded=False):
+        aba_simulado(arquivo, total_paginas, erro_pdf)
+
+
 def aba_assistente():
     st.markdown(
         """
@@ -1028,7 +961,7 @@ def aba_assistente():
         "flashcards e monte um plano para dois dias de 15 minutos”."
     )
     if st.session_state.get("pdf_bytes") is None or st.session_state.pdf_erro:
-        st.info("Primeiro, carregue um PDF na aba Simulado.")
+        st.info("Envie um PDF nesta página para conversar com o material.")
         return
 
     paginas_pdf = st.session_state.get("pdf_total_paginas", 0)
@@ -1081,20 +1014,66 @@ def aba_assistente():
             format_func=rotulo_provedor,
             key="chat_provedor",
         )
-        opcoes = modelos_do_provedor(provedor)
+        st.caption(PROVEDORES[provedor].limite)
+        if PROVEDORES[provedor].experimental:
+            st.caption("Provedor experimental; disponibilidade e limites variam por conta.")
+        if provedor == "ollama" and not ollama_disponivel():
+            st.caption("Ollama não detectado. Instale-o ou escolha outro provedor.")
+
+        modo_ollama = provedor == "ollama" or (
+            provedor == "nvidia" and usa_ollama_local("nvidia") and ollama_disponivel()
+        )
+        catalogo_ativo = bool(
+            st.session_state.catalogo_provedor == provedor
+            and st.session_state.catalogo
+            and not modo_ollama
+        )
+        opcoes = (
+            st.session_state.catalogo
+            if catalogo_ativo
+            else modelos_do_provedor(provedor)
+        )
         try:
             modelo_padrao = get_modelo(provedor)
-        except Exception:
+        except Exception as erro:
             modelo_padrao = opcoes[0] if opcoes else ""
+            st.warning(str(erro))
         if modelo_padrao and modelo_padrao not in opcoes:
             opcoes = [modelo_padrao, *opcoes]
-        modelo = st.selectbox(
+        if catalogo_ativo:
+            st.caption("Catálogo completo da API; alguns modelos podem não estar liberados.")
+        col_modelo, col_catalogo = st.columns([3, 1])
+        modelo = col_modelo.selectbox(
             "Modelo do assistente",
             opcoes,
             index=opcoes.index(modelo_padrao) if modelo_padrao in opcoes else 0,
             format_func=lambda nome: rotulo_modelo(provedor, nome),
             key="chat_modelo",
         )
+        rotulo_catalogo = (
+            "Usar modelos conhecidos" if catalogo_ativo else "Carregar catálogo completo"
+        )
+        if col_catalogo.button(rotulo_catalogo, key="chat_catalogo_toggle"):
+            if catalogo_ativo:
+                st.session_state.catalogo = None
+                st.session_state.catalogo_provedor = None
+                st.rerun()
+            try:
+                with st.spinner("Consultando modelos..."):
+                    st.session_state.catalogo = listar_modelos_texto(provedor)
+                    st.session_state.catalogo_provedor = provedor
+                st.rerun()
+            except Exception as erro:
+                st.warning(f"Não consegui carregar o catálogo: {erro}")
+        try:
+            get_client(provedor)
+        except Exception as erro:
+            st.warning(str(erro))
+
+    st.caption(
+        f"Provedor ativo nesta conversa: {PROVEDORES[provedor].nome} · "
+        f"modelo {rotulo_modelo(provedor, modelo)}"
+    )
 
     _controles_historico(memoria)
 
@@ -1191,18 +1170,13 @@ def aba_assistente():
 init_state()
 st.title("QuestIA")
 st.caption(
-    "Envie um PDF de aula e receba um simulado com gabarito, explicação e "
-    "página de origem."
+    "Envie um PDF, converse com o material e peça atividades de estudo."
 )
 
-aba1, aba2, aba3, aba4 = st.tabs(
-    ["Simulado", "Assistente", "Como funcionou", "Fundamentos"]
-)
+aba1, aba2, aba3 = st.tabs(["Estudar", "Como funcionou", "Fundamentos"])
 with aba1:
-    aba_simulado()
+    aba_estudo()
 with aba2:
-    aba_assistente()
-with aba3:
     aba_como_funcionou()
-with aba4:
+with aba3:
     aba_fundamentos()

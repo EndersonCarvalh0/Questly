@@ -52,7 +52,7 @@ def testar_render_inicial() -> None:
     at = _app()
     at.run(timeout=60)
     assert not at.exception, at.exception
-    assert len(at.tabs) == 4
+    assert len(at.tabs) == 3
     assert at.title
     print("[OK] app inicial renderizado")
 
@@ -82,6 +82,9 @@ def testar_render_chat_com_autores_e_fontes() -> None:
     ]
     at.run(timeout=60)
     assert not at.exception, at.exception
+    assert any(
+        "Provedor ativo nesta conversa" in item.value for item in at.caption
+    )
     markdown = [item.value for item in at.markdown]
     assert any("Você" in texto for texto in markdown)
     assert any("QuestIA" in texto for texto in markdown)
@@ -141,6 +144,7 @@ def testar_finalizacao_via_fila() -> None:
         ],
     )
     sim.indice = object()
+    sim.erro_geracao = "Conexão temporariamente indisponível."
     job = _job()
     at = _app()
     at.run(timeout=60)
@@ -159,6 +163,7 @@ def testar_finalizacao_via_fila() -> None:
     assert at.session_state["duracao"] == 1.23
     assert at.session_state["cancelado"] is True
     assert len(at.session_state["checagens"]) == 5
+    assert at.session_state["erro_geracao"] == sim.erro_geracao
     assert at.session_state["chat_index"] is sim.indice
     assert at.session_state["chat_index_pdf_id"] == pdf_id
     assert "Testes executados" in [s.value for s in at.subheader]
@@ -180,10 +185,18 @@ def testar_botao_parar() -> None:
 
 
 def testar_toggle_catalogo() -> None:
+    pdf = RAIZ / "eval" / "pdfs" / "Aula01_ConceitosBasicos.pdf"
     at = _app()
     at.run(timeout=60)
     assert not at.exception, at.exception
-    provedor = next(s.value for s in at.selectbox if s.label == "Provedor")
+    at.file_uploader[0].set_value(
+        (pdf.name, pdf.read_bytes(), "application/pdf")
+    )
+    at.run(timeout=60)
+    assert not at.exception, at.exception
+    provedor = next(
+        s.value for s in at.selectbox if s.label == "Provedor do assistente"
+    )
     at.session_state["catalogo"] = [
         "modelo-completo-a",
         "modelo-completo-b",
