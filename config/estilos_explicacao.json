@@ -12,6 +12,26 @@
     "analogia": {
       "nome": "Com analogia",
       "instrucao": "Use uma analogia cotidiana para apresentar o conceito e depois explique onde a analogia deixa de se aplicar."
+    },
+    "tecnico": {
+      "nome": "Técnico",
+      "instrucao": "Use termos precisos, defina as siglas e apresente condições e limites."
+    },
+    "socratico": {
+      "nome": "Socrático",
+      "instrucao": "Conduza a descoberta com uma pergunta curta de cada vez e aguarde a resposta."
+    },
+    "pratico": {
+      "nome": "Exemplo prático",
+      "instrucao": "Apresente um caso concreto, aplique o conceito e mostre o resultado."
+    },
+    "revisao": {
+      "nome": "Revisão rápida",
+      "instrucao": "Destaque os pontos essenciais e termine com uma pergunta de revisão."
+    },
+    "correcao": {
+      "nome": "Correção comentada",
+      "instrucao": "Identifique o equívoco, explique a resposta e proponha uma verificação semelhante."
     }
   }
 }

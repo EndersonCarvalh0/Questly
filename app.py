@@ -6,14 +6,24 @@ import threading
 import time
 
 import streamlit as st
+from openai import APIStatusError
 from sqlalchemy.exc import SQLAlchemyError
 
+# Importe os submódulos pelo caminho completo para que o Streamlit os
+# recarregue mesmo quando o pacote src ainda aponta para a versão anterior.
+import src.biblioteca as biblioteca
+import src.interface as ui
+import src.acesso as acesso
+from src.estudo import atividade, corrigir, diagnostico, gabarito, normalizar, pdf_texto, recomendar
+from src.tutor import saudacao
 from src.agent import carregar_configuracao, processar_mensagem
 from src.chunking import MODELO_PADRAO, chunk_por_paginas, contar_tokens, get_model
 from src.database import banco_habilitado
 from src.ingest import contar_paginas, extrair_paginas, validar_texto
-from src.memory import MAX_MESSAGES, Memoria, adicionar_mensagem, limpar_memoria
+from src.memory import GERAL, MAX_MESSAGES, Memoria, adicionar_mensagem, limpar_memoria
 from src.llm import (
+    monitorar,
+    testar_modelo,
     get_client,
     get_modelo,
     listar_modelos_texto,
@@ -25,7 +35,7 @@ from src.providers import PROVEDORES, ids_modelos, lista_provedores, rotulo_mode
 from src.prompts import prompt_v1, prompt_v2
 from src.retrieval import Indice
 
-st.set_page_config(page_title="QuestIA", page_icon="📄", layout="wide")
+st.set_page_config(page_title="Questly", page_icon="📄", layout="wide")
 
 # Tradutores podem substituir nós de texto e quebrar as atualizações do React.
 # O app já está em português; configure o documento antes de renderizar as abas.
@@ -50,17 +60,6 @@ st.html(
     unsafe_allow_javascript=True,
 )
 
-# Modelos liberados para a conta da equipe (models.list() mostra o catálogo
-# inteiro, mas alguns dão 404). O usuário também pode carregar o catálogo.
-MODELOS_CONHECIDOS = [
-    "nvidia/nemotron-3.5-bolt-e4b",
-    "nvidia/nemotron-3-ultra-550b-a55b",
-    "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "stepfun-ai/step-5-preview",
-    "mistralai/mistral-large-4-1t-a52b",
-    "minimaxai/minimax-m3.1-flash",
-]
-MODELOS_OLLAMA = ["qwen2.5:3b", "qwen2.5:7b", "llama3.2:3b"]
 STATUS_TESTE = {
     "ok": "OK",
     "falhou": "FALHOU",
@@ -85,6 +84,10 @@ def init_state():
         "n_chunks": 0,
         "paginas_filtro": None,
         "pdf_id": 0,
+        "pdf_sha256": GERAL,
+        "resultados": [],
+        "notas_pendentes": {},
+        "conversas_locais": {},
         "pdf_assinatura": None,
         "pdf_total_paginas": 0,
         "pdf_erro": None,
@@ -127,6 +130,7 @@ def limpar_geracao():
     st.session_state.descartadas = 0
     st.session_state.falhas = []
     st.session_state.checagens = []
+    st.session_state.consumo_simulado = {}
 
 
 def provedor_inicial() -> str:
@@ -151,56 +155,44 @@ def provedores_para_ui() -> list[str]:
 def modelos_do_provedor(provedor: str) -> list[str]:
     if provedor == "nvidia":
         if usa_ollama_local("nvidia") and ollama_disponivel():
-            return MODELOS_OLLAMA
-        return MODELOS_CONHECIDOS
-    if provedor == "ollama":
-        return MODELOS_OLLAMA
+            return ids_modelos("ollama")
     return ids_modelos(provedor)
 
 
 def _preparar_pdf(arquivo) -> tuple[int, str | None]:
-    if arquivo is None:
-        st.session_state.pdf_assinatura = None
-        st.session_state.pdf_total_paginas = 0
-        st.session_state.pdf_erro = None
-        st.session_state.pdf_bytes = None
-        st.session_state.chat_index = None
-        st.session_state.chat_index_pdf_id = None
-        st.session_state.chat_messages = limpar_memoria()
-        st.session_state.chat_banco_id = None
-        return 0, None
-
-    assinatura = (
-        getattr(arquivo, "name", ""),
-        getattr(arquivo, "size", 0),
-        getattr(arquivo, "file_id", None),
+    e = st.session_state
+    if arquivo is not None:
+        e.historico_leitura = None
+    historico = e.get("historico_leitura")
+    escopo = historico[0] if historico else GERAL
+    assinatura = None if arquivo is None else (
+        arquivo.name, getattr(arquivo, "size", 0), getattr(arquivo, "file_id", None)
     )
-    if st.session_state.get("pdf_assinatura") == assinatura:
-        return (
-            st.session_state.get("pdf_total_paginas", 0),
-            st.session_state.get("pdf_erro"),
-        )
-
-    st.session_state.pdf_id += 1
-    st.session_state.pdf_assinatura = assinatura
-    st.session_state.chat_banco_id = None
-    st.session_state.chat_banco_erro = None
-    st.session_state.chat_anteriores = False
-    try:
-        dados = arquivo.getvalue()
-        st.session_state.pdf_bytes = dados
-        st.session_state.pdf_sha256 = hashlib.sha256(dados).hexdigest()
-        st.session_state.chat_index = None
-        st.session_state.chat_index_pdf_id = None
-        st.session_state.chat_messages = limpar_memoria()
-        total = contar_paginas(dados)
-        erro = None
-    except Exception as e:
-        total = 0
-        erro = f"Não consegui ler o PDF: {e}"
-    st.session_state.pdf_total_paginas = total
-    st.session_state.pdf_erro = erro
-    return total, erro
+    if e.pdf_assinatura == assinatura and (arquivo is not None or escopo == e.pdf_sha256):
+        return e.pdf_total_paginas, e.pdf_erro
+    if e.geracao:
+        e.geracao["cancelar"].set()
+    limpar_geracao()
+    e.conversas_locais[e.pdf_sha256] = e.chat_messages
+    e.pdf_id += 1
+    e.pdf_assinatura = assinatura
+    e.chat_banco_id = e.chat_banco_erro = None
+    e.chat_anteriores = False
+    e.chat_index = e.chat_index_pdf_id = None
+    e.pdf_bytes = e.pdf_erro = None
+    e.pdf_total_paginas = 0
+    e.pdf_sha256 = escopo
+    if arquivo is not None:
+        try:
+            dados = arquivo.getvalue()
+            e.pdf_total_paginas = contar_paginas(dados)
+            e.pdf_bytes = dados
+            e.pdf_sha256 = (arquivo.file_id if isinstance(arquivo, biblioteca.Arquivo)
+                            else hashlib.sha256(dados).hexdigest())
+        except Exception:
+            e.pdf_erro = "Não consegui ler o PDF. Verifique se o arquivo está protegido ou danificado."
+    e.chat_messages = e.conversas_locais.get(e.pdf_sha256, [])
+    return e.pdf_total_paginas, e.pdf_erro
 
 
 def _controles_filtro(
@@ -286,7 +278,7 @@ def estado_tentativa(checks: list) -> str:
 
 def markdown_simulado() -> str:
     questoes = st.session_state.questoes
-    linhas = ["# Simulado QuestIA", "", resumo_geracao(), ""]
+    linhas = ["# Simulado Questly", "", resumo_geracao(), ""]
     filtro = st.session_state.get("paginas_filtro")
     if filtro:
         linhas.extend([f"**Material filtrado:** páginas {filtro[0]}–{filtro[1]}", ""])
@@ -319,14 +311,16 @@ def exportar_simulado():
     filtro = st.session_state.get("paginas_filtro")
     if filtro:
         dados["paginas_filtro"] = list(filtro)
-    col_json, col_md = st.columns(2)
+    col_json, col_md, col_pdf = st.columns(3)
+    col_pdf.download_button("Baixar PDF", pdf_texto("Questly | Simulado", markdown_simulado()),
+                            "simulado.pdf", "application/pdf", width="stretch")
     col_json.download_button(
         "Baixar JSON",
         data=json.dumps(dados, ensure_ascii=False, indent=2),
         file_name="simulado.json",
         mime="application/json",
         key="download_json",
-        use_container_width=True,
+        width="stretch",
     )
     col_md.download_button(
         "Baixar Markdown",
@@ -334,7 +328,7 @@ def exportar_simulado():
         file_name="simulado.md",
         mime="text/markdown",
         key="download_md",
-        use_container_width=True,
+        width="stretch",
     )
 
 
@@ -355,13 +349,24 @@ def render_questoes():
             f"q{i}",
             opcoes,
             index=None,
+            disabled=st.session_state.corrigido,
             key=f"resp_{st.session_state.geracao_id}_{i}",
             label_visibility="collapsed",
         )
         st.session_state.respostas[i] = escolha
 
-    if st.button("Corrigir", type="primary"):
-        st.session_state.corrigido = True
+    estado = st.session_state
+    if st.button("Corrigir", type="primary", disabled=estado.corrigido):
+        quiz = atividade(questoes, estado.get("tema_simulado", ""), "simulado")
+        marcadas = ["ABCD".index(v[0]) if v else None for v in
+                    (estado.respostas.get(i) for i in range(len(questoes)))]
+        if ui.faltam_respostas(marcadas):
+            return
+        resultado = corrigir(quiz, marcadas, (estado.pdf_assinatura or ("Simulado",))[0])
+        ui.registrar(resultado, None if estado.chat_banco_erro else estado.chat_banco_id)
+        estado.sugestao_simulado = recomendar(resultado)
+        estado.corrigido = True
+        st.rerun()
 
     if st.session_state.corrigido:
         acertos = 0
@@ -379,12 +384,15 @@ def render_questoes():
             st.caption(f"Justificativa: {q.justificativa}")
             st.caption(f"Origem: p. {q.pagina} — evidência: “{q.evidencia}”")
         st.success(f"Nota: {acertos}/{len(questoes)}")
+        st.info(estado.sugestao_simulado)
 
     st.divider()
     exportar_simulado()
 
 
 def _finalizar_geracao(sim, pdf_id=None):
+    consumo = (st.session_state.geracao or {}).get("consumo", {})
+    st.session_state.consumo_simulado = consumo
     st.session_state.questoes = sim.questoes
     st.session_state.trechos = sim.trechos
     st.session_state.avisos = sim.avisos
@@ -392,7 +400,7 @@ def _finalizar_geracao(sim, pdf_id=None):
     st.session_state.n_paginas = sim.n_paginas
     st.session_state.n_chunks = sim.n_chunks
     st.session_state.paginas_filtro = sim.paginas_filtro
-    st.session_state.modelo_usado = sim.modelo
+    st.session_state.modelo_usado = consumo.get("alternativo", sim.modelo)
     st.session_state.provedor_usado = sim.provedor
     st.session_state.duracao = sim.duracao
     st.session_state.cancelado = sim.cancelado
@@ -437,20 +445,22 @@ def _worker_geracao(
     cancelar = job["cancelar"]
     inicio = time.perf_counter()
     try:
-        sim = gerar_simulado(
-            arquivo_bytes,
-            n,
-            tema=tema,
-            modelo=modelo,
-            provedor=provedor,
-            pagina_inicio=pagina_inicio,
-            pagina_fim=pagina_fim,
-            progresso=lambda i, total: fila.put(("progresso", i, total)),
-            etapa=lambda mensagem: fila.put(("etapa", mensagem)),
-            cancelar=cancelar,
-            indice_precalculado=indice_precalculado,
-            avisos_precalculados=avisos_precalculados,
-        )
+        with monitorar(job.setdefault("consumo", {}), job.get("reserva")):
+            sim = gerar_simulado(
+                arquivo_bytes,
+                n,
+                tema=tema,
+                nivel=job.get("nivel", ""),
+                modelo=modelo,
+                provedor=provedor,
+                pagina_inicio=pagina_inicio,
+                pagina_fim=pagina_fim,
+                progresso=lambda i, total: fila.put(("progresso", i, total)),
+                etapa=lambda mensagem: fila.put(("etapa", mensagem)),
+                cancelar=cancelar,
+                indice_precalculado=indice_precalculado,
+                avisos_precalculados=avisos_precalculados,
+            )
         fila.put(("ok", sim, job.get("pdf_id")))
     except Exception as e:
         fila.put(("erro", str(e), time.perf_counter() - inicio))
@@ -506,7 +516,12 @@ def aba_simulado(arquivo, total_paginas, erro_pdf):
             total_paginas, st.session_state.pdf_id
         )
 
-    tema = ""
+    tema = st.text_input("Tema do simulado (opcional)", key=f"tema_{st.session_state.pdf_id}").strip()
+    grupos = diagnostico(ui.do_material()) or []
+    nivel = next((g["nivel"] for g in grupos if normalizar(g["tema"]) ==
+                  normalizar(tema or "Revisão geral")), "")
+    if nivel:
+        st.caption(f"Nível sugerido pelo último resultado · {nivel}")
     provedor = st.session_state.get("chat_provedor") or provedor_inicial()
     modelo = st.session_state.get("chat_modelo") or get_modelo(provedor)
 
@@ -522,7 +537,7 @@ def aba_simulado(arquivo, total_paginas, erro_pdf):
     n = col1.number_input("Questões", min_value=1, max_value=5, value=3)
     gerando = st.session_state.get("geracao") is not None
     gerar = col2.button(
-        "Gerar questões",
+        "Gerar de novo" if st.session_state.questoes else "Gerar questões",
         type="primary",
         disabled=(
             arquivo is None
@@ -537,13 +552,22 @@ def aba_simulado(arquivo, total_paginas, erro_pdf):
         limpar_geracao()
         indice_precalculado = None
         avisos_precalculados = None
+        if not filtro_ativo and st.session_state.get("selecao"):
+            try:
+                _indice_do_pdf()
+            except (SQLAlchemyError, ValueError):
+                st.error("Não consegui carregar o índice. Reabra a seleção na biblioteca.")
+                return
         if (
             not filtro_ativo
             and st.session_state.get("chat_index_pdf_id") == st.session_state.pdf_id
         ):
             indice_precalculado = st.session_state.get("chat_index")
             avisos_precalculados = st.session_state.get("chat_index_avisos", [])
+        st.session_state.tema_simulado = tema
         job = {
+            "nivel": nivel,
+            "reserva": st.session_state.get("reserva"),
             "id": time.time_ns(),
             "pdf_id": st.session_state.pdf_id,
             "fila": queue.Queue(),
@@ -588,17 +612,15 @@ def aba_simulado(arquivo, total_paginas, erro_pdf):
         )
 
     if st.session_state.questoes:
+        ui.acoes_da_mensagem({"recursos": st.session_state.get("consumo_simulado")}, None)
         render_questoes()
-        if st.button("Gerar de novo"):
-            limpar_geracao()
-            st.rerun()
 
 
 def aba_como_funcionou():
     st.subheader("Prompts iniciais")
     st.caption(
         "A versão v2 é usada por padrão. O marcador abaixo representa os trechos "
-        "recuperados do PDF; em uma nova tentativa, o QuestIA também envia o motivo "
+        "recuperados do PDF; em uma nova tentativa, o Questly também envia o motivo "
         "da rejeição e, na v2, os enunciados já gerados para evitar repetição."
     )
     contexto_exemplo = "[TRECHOS RECUPERADOS DO PDF]"
@@ -704,7 +726,7 @@ def aba_como_funcionou():
 
 
 def aba_fundamentos():
-    st.subheader("Os 5 conteúdos da unidade no QuestIA")
+    st.subheader("Os 5 conteúdos da unidade no Questly")
     n_paginas = st.session_state.get("n_paginas", 0)
     n_chunks = st.session_state.get("n_chunks", 0)
     trechos = st.session_state.get("trechos", [])
@@ -783,6 +805,13 @@ def _indice_do_pdf():
         and st.session_state.get("chat_index_pdf_id") == st.session_state.pdf_id
     ):
         return st.session_state.chat_index
+    selecao = st.session_state.get("selecao")
+    if selecao:
+        indice = biblioteca.IndiceBiblioteca(ui.perfil(), selecao.partes)
+        st.session_state.chat_index = indice
+        st.session_state.chat_index_pdf_id = st.session_state.pdf_id
+        st.session_state.chat_index_avisos = []
+        return indice
     paginas = extrair_paginas(st.session_state.pdf_bytes)
     validar_texto(paginas)
     chunks, avisos = chunk_por_paginas(paginas, max_tokens=250, sobreposicao=40)
@@ -801,15 +830,15 @@ def _memoria_do_pdf() -> Memoria | None:
         st.caption("Conversa temporária · disponível apenas nesta sessão.")
         return None
 
-    perfil = os.getenv("QUESTLY_PERFIL", "").strip() or "local"
+    perfil = ui.perfil()
     memoria = Memoria(perfil, estado.pdf_sha256)
     if estado.chat_banco_id != memoria:
         estado.chat_banco_id = memoria
         estado.chat_banco_erro = None
         estado.chat_anteriores = False
-        estado.chat_messages = limpar_memoria()
         try:
             estilo, mensagens = memoria.carregar(MAX_MESSAGES + 1)
+            ui.carregar_resultados(memoria)
             estado.chat_estilo = estilo
             estado.chat_estilo_seletor = estilo
             estado.chat_messages = mensagens[-MAX_MESSAGES:]
@@ -822,15 +851,15 @@ def _memoria_do_pdf() -> Memoria | None:
             estado.chat_banco_erro + " A conversa continua nesta sessão. "
             "Recarregar substitui as mensagens temporárias pelo histórico salvo."
         )
+        if estado.notas_pendentes:
+            st.caption("Ao reconectar, as notas pendentes desta sessão serão salvas. "
+                       "Reconecte antes de sair para não perdê-las.")
         if st.button("Recarregar histórico salvo", key="chat_reconectar"):
             estado.chat_banco_id = None
             st.rerun()
         return None
 
-    st.caption(
-        f"MariaDB · Perfil local **{perfil}** · Mensagens e trechos consultados ficam "
-        "salvos. Reenvie este PDF para retomar a conversa."
-    )
+    st.caption("MariaDB · Mensagens, atividades e trechos consultados ficam salvos neste perfil.")
     return memoria
 
 
@@ -853,7 +882,7 @@ def _controles_historico(memoria: Memoria | None) -> None:
         st.rerun()
 
     with st.popover("Limpar conversa"):
-        st.write("Isso apaga todo o histórico deste PDF no perfil atual, inclusive no MariaDB.")
+        st.write("Apagar mensagens e planos desta conversa? As notas serão mantidas.")
         if st.button("Confirmar exclusão", key="chat_limpar"):
             try:
                 memoria.limpar()
@@ -866,13 +895,18 @@ def _controles_historico(memoria: Memoria | None) -> None:
 
 
 def aba_estudo():
-    arquivo = st.file_uploader(
-        "Envie um PDF de aula (texto selecionável)", type="pdf", key="pdf_estudo"
-    )
+    arquivo = ui.arquivo_estudo()
     total_paginas, erro_pdf = _preparar_pdf(arquivo)
     if erro_pdf:
         st.error(erro_pdf)
+    elif arquivo:
+        st.caption(f"{arquivo.name} · {total_paginas} páginas")
+        if isinstance(arquivo, biblioteca.Arquivo) and len(arquivo.partes) > 1:
+            for _, nome, inicio, tamanho in arquivo.partes:
+                st.caption(f"Páginas {inicio+1}–{inicio+tamanho} · {nome}")
     aba_assistente()
+    if not arquivo and not st.session_state.geracao and not st.session_state.questoes:
+        return
     st.divider()
     with st.expander("Simulado interativo com correção", expanded=False):
         aba_simulado(arquivo, total_paginas, erro_pdf)
@@ -882,29 +916,6 @@ def aba_assistente():
     st.markdown(
         """
         <style>
-        .questia-chat-intro {
-            padding: 1rem 1.15rem;
-            margin: .4rem 0 1.1rem;
-            border: 1px solid color-mix(in srgb, var(--primary-color) 28%, var(--secondary-background-color));
-            border-radius: 1rem;
-            background: linear-gradient(115deg,
-                color-mix(in srgb, var(--primary-color) 10%, var(--secondary-background-color)),
-                var(--secondary-background-color));
-        }
-        .questia-chat-kicker {
-            color: var(--primary-color);
-            font-size: .73rem;
-            font-weight: 700;
-            letter-spacing: .09em;
-            text-transform: uppercase;
-            margin-bottom: .25rem;
-        }
-        .questia-chat-status {
-            color: var(--text-color);
-            opacity: .76;
-            font-size: .88rem;
-            margin: 0;
-        }
         div[class*="st-key-chat_user_"] {
             width: 82%;
             margin: .7rem 0 .7rem auto;
@@ -955,25 +966,9 @@ def aba_assistente():
         """,
         unsafe_allow_html=True,
     )
-    st.subheader("Converse com seu material")
-    st.caption(
-        "Combine pedidos na mesma mensagem. Experimente “Resuma o PDF, crie três "
-        "flashcards e monte um plano para dois dias de 15 minutos”."
-    )
-    if st.session_state.get("pdf_bytes") is None or st.session_state.pdf_erro:
-        st.info("Envie um PDF nesta página para conversar com o material.")
+    com_pdf = st.session_state.pdf_bytes is not None
+    if not com_pdf and st.session_state.pdf_erro:
         return
-
-    paginas_pdf = st.session_state.get("pdf_total_paginas", 0)
-    st.markdown(
-        "<div class='questia-chat-intro'>"
-        "<div class='questia-chat-kicker'>Assistente de estudos</div>"
-        f"<p class='questia-chat-status'>Documento conectado · {paginas_pdf} páginas · "
-        "Pergunte, peça uma explicação ou solicite uma atividade.</p>"
-        "</div>",
-        unsafe_allow_html=True,
-    )
-
     try:
         config = carregar_configuracao()
     except Exception as erro:
@@ -981,6 +976,20 @@ def aba_assistente():
         return
 
     memoria = _memoria_do_pdf()
+    historico = st.session_state.get("historico_leitura")
+    if historico:
+        st.subheader(historico[1])
+        st.caption("Você pode responder às questões salvas aqui. Para fazer novas perguntas sobre o "
+                   "conteúdo, reabra o PDF em Material de estudo.")
+    elif not st.session_state.chat_messages:
+        st.subheader(saudacao(ui.nome()) + " O que vamos estudar?")
+        prefs = ui.preferencias()
+        if prefs.get("minutos"):
+            st.caption(f"Seu ritmo de estudo · {prefs['minutos']} minutos por dia")
+        if not com_pdf and prefs.get("disciplinas"):
+            st.text("Disciplinas · " + prefs["disciplinas"])
+        st.write("Posso explicar um conceito, criar exercícios ou montar um plano com você."
+                 if not com_pdf else "Pergunte sobre o material ou combine pedidos de resumo, questões e plano.")
     with st.expander("Preferências do assistente", expanded=False):
         estilos = config["estilos"]
         estilo_atual = st.session_state.get("chat_estilo", "simples")
@@ -1050,6 +1059,19 @@ def aba_assistente():
             format_func=lambda nome: rotulo_modelo(provedor, nome),
             key="chat_modelo",
         )
+        reservas = [m for m in ids_modelos(provedor) if m != modelo and (
+            (provedor == "nvidia" and not modo_ollama)
+            or (provedor == "openrouter" and m.endswith(":free")))]
+        reserva = None
+        if reservas:
+            reserva = st.selectbox(
+                "Modelo reserva no mesmo provedor", [None, *reservas],
+                index=1 if provedor == "nvidia" else 0,
+                format_func=lambda m: rotulo_modelo(provedor, m) if m else "Desativado",
+                help="Se o modelo ficar indisponível, o mesmo provedor recebe uma segunda tentativa.",
+                key=f"reserva_{provedor}_{modelo}",
+            )
+        st.session_state.reserva = reserva
         rotulo_catalogo = (
             "Usar modelos conhecidos" if catalogo_ativo else "Carregar catálogo completo"
         )
@@ -1067,31 +1089,41 @@ def aba_assistente():
                 st.warning(f"Não consegui carregar o catálogo: {erro}")
         try:
             get_client(provedor)
+            if st.button("Testar modelos selecionados", help="Envia apenas um pedido curto de teste, sem histórico nem arquivos."):
+                for alvo in filter(None, (modelo, reserva)):
+                    with st.spinner(f"Testando {alvo}..."):
+                        ok, detalhe = testar_modelo(provedor, alvo)
+                    (st.success if ok else st.warning)(f"{alvo} · {detalhe}")
         except Exception as erro:
             st.warning(str(erro))
 
     st.caption(
         f"Provedor ativo nesta conversa: {PROVEDORES[provedor].nome} · "
         f"modelo {rotulo_modelo(provedor, modelo)}"
+        + (f" · reserva {rotulo_modelo(provedor, reserva)}" if reserva else "")
     )
 
     _controles_historico(memoria)
 
     pedido_sugerido = None
-    if not st.session_state.chat_messages:
-        st.caption("Comece com uma pergunta ou escolha uma sugestão:")
+    if not st.session_state.chat_messages and com_pdf:
         col_a, col_b, col_c = st.columns(3)
-        if col_a.button("Do que trata o PDF?", key="sugestao_visao_geral", use_container_width=True):
+        if col_a.button("Do que trata o PDF?", key="sugestao_visao_geral", width="stretch"):
             pedido_sugerido = "Do que se trata este arquivo?"
-        if col_b.button("Resumo e flashcards", key="sugestao_revisao", use_container_width=True):
+        if col_b.button("Resumo e flashcards", key="sugestao_revisao", width="stretch"):
             pedido_sugerido = "Resuma o arquivo e crie 3 flashcards sobre os principais conceitos."
-        if col_c.button("Crie questões", key="sugestao_questoes", use_container_width=True):
+        if col_c.button("Crie questões", key="sugestao_questoes", width="stretch"):
             pedido_sugerido = "Crie 3 questões sobre os assuntos principais do PDF."
+
+    elif not historico and not st.session_state.chat_messages:
+        for col, sugestao in zip(st.columns(3), ("Olá, tudo bem?", "Por onde começar?", "O que você pode fazer?")):
+            if col.button(sugestao, width="stretch"):
+                pedido_sugerido = sugestao
 
     for indice_mensagem, mensagem in enumerate(st.session_state.chat_messages):
         eh_usuario = mensagem["role"] == "user"
         papel = "user" if eh_usuario else "assistant"
-        autor = "Você" if eh_usuario else "QuestIA · assistente"
+        autor = "Você" if eh_usuario else "Questly · assistente"
         autor_classe = "user" if eh_usuario else "assistant"
         with st.container(key=f"chat_{papel}_{indice_mensagem}"):
             st.markdown(
@@ -1101,8 +1133,14 @@ def aba_assistente():
             )
             if mensagem.get("erro"):
                 st.error(mensagem["content"])
+            elif not eh_usuario and mensagem.get("recursos", {}).get("quizzes"):
+                ui.quiz_no_chat(mensagem, memoria)
+            elif mensagem.get("acao") == "flashcards" and mensagem.get("recursos", {}).get("cartoes"):
+                st.markdown("Tente responder antes de abrir cada cartão.")
             else:
                 st.markdown(mensagem["content"])
+            if not eh_usuario:
+                ui.acoes_da_mensagem(mensagem, memoria)
             acao = mensagem.get("acao")
             if acao in config["acoes"]:
                 st.caption(f"Ação · {config['acoes'][acao]['nome']}")
@@ -1119,9 +1157,43 @@ def aba_assistente():
                         st.markdown(f"**{fonte['pagina']}**{score}{uso}")
                         st.caption(fonte["texto"][:700])
 
-    pedido = st.chat_input("Escreva sua mensagem…") or pedido_sugerido
+    if historico:
+        return
+
+    historico_anterior = st.session_state.chat_messages
+    if (
+        len(historico_anterior) >= 2
+        and historico_anterior[-1].get("erro")
+        and historico_anterior[-2]["role"] == "user"
+        and st.button(
+            f"Tentar novamente com {rotulo_modelo(provedor, modelo)}",
+            key="chat_repetir",
+        )
+    ):
+        pedido_sugerido = historico_anterior[-2]["content"]
+        # Substitui a tentativa que falhou sem reenviar a pergunta duas vezes.
+        historico_anterior = historico_anterior[:-2]
+
+    sugestoes = []
+    ultimo = historico_anterior[-1].get("recursos", {}) if historico_anterior else {}
+    if ultimo.get("aguardando_tema"):
+        if com_pdf:
+            sugestoes.append("Usar o PDF inteiro")
+        sugestoes.append("Cancelar")
+    elif ultimo.get("quizzes") and not any(
+        r["id"] == ultimo["quizzes"][0]["id"] for r in ui.do_material()
+    ):
+        sugestoes.append("Mostre o gabarito")
+    if ui.do_material() and not ultimo.get('aguardando_tema'):
+        sugestoes.extend(["Revisar erros", "Adapte meu plano", "Meu desempenho"])
+    if sugestoes:
+        for col, texto in zip(st.columns(len(sugestoes)), sugestoes):
+            if col.button(texto, width="stretch"):
+                pedido_sugerido = texto
+    convite = ("Digite o assunto que quer estudar…" if ultimo.get("aguardando_tema")
+               else "Escreva uma mensagem…")
+    pedido = st.chat_input(convite) or pedido_sugerido
     if pedido:
-        historico_anterior = st.session_state.chat_messages
         st.session_state.chat_messages = adicionar_mensagem(
             historico_anterior, "user", pedido
         )
@@ -1130,9 +1202,11 @@ def aba_assistente():
         def mostrar_etapa(numero, total, nome):
             andamento.progress((numero - 1) / total, text=f"Etapa {numero} de {total} · {nome}")
 
+        recursos = {}
         try:
-            with st.spinner("Consultando o material..."):
-                indice = _indice_do_pdf()
+            arquivo_nome = st.session_state.pdf_assinatura[0][:255] if com_pdf else "Conversa geral"
+            with st.spinner("Preparando resposta..."), monitorar(recursos, reserva):
+                indice = _indice_do_pdf if com_pdf else None
                 acao, resposta, fontes = processar_mensagem(
                     pedido,
                     historico_anterior,
@@ -1141,41 +1215,68 @@ def aba_assistente():
                     modelo,
                     provedor,
                     progresso=mostrar_etapa,
+                    recursos=recursos, resultados=ui.do_material(),
+                    nome=ui.nome(), arquivo=arquivo_nome, preferencias=ui.preferencias(),
                 )
+            if "resultado" in recursos:
+                original = recursos["resultado"]
+                salvo = ui.registrar(original, memoria)
+                if salvo["respostas"] != original["respostas"]:
+                    resposta = "A primeira tentativa já estava registrada.\n\n" + gabarito(salvo)
+                    recursos["resultado"] = salvo
             st.session_state.chat_messages = adicionar_mensagem(
                 st.session_state.chat_messages,
                 "assistant",
                 resposta,
             )
             st.session_state.chat_messages[-1].update({"acao": acao, "fontes": fontes})
+            if recursos:
+                st.session_state.chat_messages[-1]["recursos"] = recursos
+
             if memoria:
                 try:
                     memoria.salvar_turno(
-                        st.session_state.pdf_assinatura[0], pedido, resposta, acao, fontes
+                        arquivo_nome, pedido, resposta, acao, fontes, recursos or None
                     )
                     if len(historico_anterior) + 2 > MAX_MESSAGES:
                         st.session_state.chat_anteriores = True
                 except (SQLAlchemyError, ValueError):
                     st.session_state.chat_banco_erro = "Não consegui confirmar a gravação no MariaDB."
         except Exception as erro:
+            if isinstance(erro, APIStatusError):
+                detalhe = {
+                    400: "O provedor recusou o pedido. Tente uma mensagem menor ou outro modelo.",
+                    401: "Confira a chave de acesso do provedor.",
+                    403: "A conta não tem acesso a esse recurso.",
+                    404: "Escolha outro modelo disponível para sua conta.",
+                    429: "Limite de uso atingido. Aguarde antes de tentar de novo.",
+                }.get(erro.status_code, "Falha no serviço de IA. Tente novamente mais tarde.")
+                detalhe = f"{detalhe} (HTTP {erro.status_code})"
+            elif isinstance(erro, SQLAlchemyError):
+                detalhe = "Não consegui consultar a biblioteca. Confira a conexão com o banco."
+            else:
+                detalhe = str(erro)
             st.session_state.chat_messages = adicionar_mensagem(
                 st.session_state.chat_messages,
                 "assistant",
-                f"Não consegui concluir esse pedido: {erro}",
+                f"Não consegui concluir esse pedido. {detalhe}",
             )
             st.session_state.chat_messages[-1]["erro"] = True
+            st.session_state.chat_messages[-1]["recursos"] = {
+                k: recursos[k] for k in ("chamadas", "etapas", "alternativo") if k in recursos
+            }
         st.rerun()
 
 
 init_state()
-st.title("QuestIA")
-st.caption(
-    "Envie um PDF, converse com o material e peça atividades de estudo."
-)
-
-aba1, aba2, aba3 = st.tabs(["Estudar", "Como funcionou", "Fundamentos"])
+acesso.exigir_login()
+ui.lateral()
+st.title("Questly")
+aba1, painel, aba2, aba3 = st.tabs(["Estudar", "Progresso", "Como funcionou", "Fundamentos"])
 with aba1:
     aba_estudo()
+with painel:
+    ui.progresso()
 with aba2:
     aba_como_funcionou()
 with aba3:

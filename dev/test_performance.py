@@ -62,7 +62,7 @@ def testar_cliente_http_reutilizado():
 def testar_modelo_carregado_uma_vez_em_acesso_concorrente():
     nome = "modelo-concorrente-teste"
     fake_modelo = object()
-    with patch.object(chunking, "SentenceTransformer", return_value=fake_modelo) as criar:
+    with patch("sentence_transformers.SentenceTransformer", return_value=fake_modelo) as criar:
         with ThreadPoolExecutor(max_workers=4) as pool:
             modelos = list(pool.map(lambda _: chunking.get_model(nome), range(8)))
     assert criar.call_count == 1
@@ -111,7 +111,31 @@ def testar_pipeline_reutiliza_indice_precalculado():
     assert simulado.chunks is indice.chunks
 
 
+def testar_consumo_isolado():
+    from threading import Barrier
+    from types import SimpleNamespace
+    from src.llm import chat, ultimo_consumo
+
+    barreira = Barrier(2, timeout=10)
+
+    def responder(model, **kwargs):
+        uso = SimpleNamespace(prompt_tokens=int(model), completion_tokens=1, total_tokens=int(model)+1)
+        escolha = SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")
+        return SimpleNamespace(usage=uso, choices=[escolha])
+
+    def executar(modelo):
+        chat([], modelo=modelo, provedor="nvidia")
+        barreira.wait()
+        return ultimo_consumo()["total_tokens"]
+
+    with patch("src.llm.get_client") as cliente, ThreadPoolExecutor(max_workers=2) as pool:
+        cliente.return_value.chat.completions.create.side_effect = responder
+        assert list(pool.map(executar, ["10", "50"])) == [11, 51]
+    print("[OK] consumo isolado entre duas chamadas simultâneas")
+
+
 def main():
+    testar_consumo_isolado()
     testar_selecao_top_k()
     testar_busca_semantica_respeita_top_k()
     testar_indice_central_limitado()

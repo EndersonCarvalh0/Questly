@@ -4,32 +4,60 @@
     "visao_geral": {
       "nome": "Visão geral do documento",
       "descricao": "Explicar do que trata o PDF, seus objetivos e principais conceitos.",
-      "parametros": ["estilo"]
+      "parametros": [
+        "estilo"
+      ]
     },
     "pergunta": {
       "nome": "Consulta ao material",
       "descricao": "Responder a uma dúvida ou explicar um conceito. Inclua a pergunta completa em consulta.",
-      "parametros": ["consulta", "estilo"]
+      "parametros": [
+        "consulta",
+        "estilo"
+      ]
     },
     "resumo": {
       "nome": "Resumo",
       "descricao": "Resumir o documento inteiro ou um tema em tópicos.",
-      "parametros": ["consulta", "estilo"]
+      "parametros": [
+        "consulta",
+        "estilo"
+      ]
     },
     "flashcards": {
       "nome": "Flashcards",
       "descricao": "Criar cartões de pergunta e resposta para revisão.",
-      "parametros": ["consulta", "quantidade", "estilo"]
+      "parametros": [
+        "consulta",
+        "quantidade",
+        "estilo"
+      ]
     },
     "questoes": {
       "nome": "Questões",
       "descricao": "Gerar questões de múltipla escolha com gabarito e evidência do PDF.",
-      "parametros": ["consulta", "quantidade"]
+      "parametros": [
+        "consulta",
+        "quantidade"
+      ]
     },
     "plano_estudo": {
       "nome": "Plano de estudo",
       "descricao": "Organizar atividades de estudo conforme o objetivo, o prazo e o tempo disponível por dia.",
-      "parametros": ["consulta", "objetivo", "dias", "minutos_por_dia"]
+      "parametros": [
+        "consulta",
+        "objetivo",
+        "dias",
+        "minutos_por_dia"
+      ]
+    },
+    "conversa": {
+      "nome": "Conversa",
+      "descricao": "Conversar, orientar, motivar, esclarecer o objetivo ou perguntar sobre informações ausentes sem fingir consultar um PDF.",
+      "parametros": [
+        "consulta",
+        "estilo"
+      ]
     }
   }
 }

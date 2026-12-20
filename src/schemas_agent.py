@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 Acao = Literal[
+    "conversa",
     "pergunta",
     "visao_geral",
     "questoes",
@@ -11,7 +12,9 @@ Acao = Literal[
     "flashcards",
     "plano_estudo",
 ]
-Estilo = Literal["simples", "passo_a_passo", "analogia"]
+Estilo = Literal[
+    "simples", "passo_a_passo", "analogia", "tecnico", "socratico", "pratico", "revisao", "correcao"
+]
 MAX_ACOES = 6
 
 

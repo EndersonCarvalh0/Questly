@@ -16,8 +16,13 @@ def limpar(texto: str) -> str:
 
 def _abrir(fonte):
     if isinstance(fonte, (bytes, bytearray)):
-        return pymupdf.open(stream=fonte, filetype="pdf")
-    return pymupdf.open(fonte)
+        doc = pymupdf.open(stream=fonte, filetype="pdf")
+    else:
+        doc = pymupdf.open(fonte)
+    if doc.needs_pass:
+        doc.close()
+        raise ValueError("PDF protegido por senha. Use uma cópia desbloqueada.")
+    return doc
 
 
 def contar_paginas(fonte) -> int:

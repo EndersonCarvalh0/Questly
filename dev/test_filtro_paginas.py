@@ -86,7 +86,26 @@ def testar_pipeline_com_filtro() -> None:
     print("[OK] pipeline aplica o filtro antes do índice")
 
 
+def testar_pdf_protegido():
+    import pymupdf
+    from src.ingest import extrair_paginas
+
+    with pymupdf.open() as doc:
+        doc.new_page()
+        dados = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                            owner_pw="teste", user_pw="aluno")
+    for ler in (contar_paginas, extrair_paginas):
+        try:
+            ler(dados)
+        except ValueError as erro:
+            assert "senha" in str(erro)
+        else:
+            raise AssertionError("PDF protegido aceito")
+    print("[OK] arquivo com senha detectado antes de iniciar a atividade")
+
+
 def main() -> None:
+    testar_pdf_protegido()
     testar_filtro_de_chunks()
     testar_pdf_real()
     testar_pipeline_com_filtro()

@@ -20,5 +20,32 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  web:
+    profiles: [web]
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      MARIADB_HOST: db
+      MARIADB_PORT: "3306"
+      MARIADB_DATABASE: ${MARIADB_DATABASE}
+      MARIADB_USER: ${MARIADB_USER}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD}
+      QUESTLY_DB_ENABLED: "true"
+      TZ: America/Fortaleza
+    ports:
+      - "127.0.0.1:${QUESTLY_WEB_PORT:-8501}:8501"
+    volumes:
+      - modelos:/home/questly/modelos
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8501/_stcore/health',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+
 volumes:
+  modelos:
   dados_mariadb:

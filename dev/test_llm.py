@@ -9,7 +9,7 @@ sys.path.insert(0, ".")
 
 from pydantic import ValidationError
 
-from src.llm import chat, extrair_json, get_client, get_modelo
+from src.llm import chat, extrair_json, get_client, get_modelo, ultimo_consumo
 from src.schema import Questao
 
 TEXTO = (
@@ -56,7 +56,7 @@ def main() -> int:
         print(f"[ERRO na chamada] {type(e).__name__}: {e}")
         return 1
 
-    print(f"usage: {chat.ultimo_usage}")
+    print(f"usage: {ultimo_consumo()}")
     print(f"\nResposta bruta:\n{saida[:800]}\n")
 
     try:

@@ -1,3 +1,5 @@
+import re
+
 from pydantic import BaseModel, Field, field_validator
 
 ALTERNATIVAS = 4
@@ -25,9 +27,13 @@ class Questao(BaseModel):
         v = [a.strip() for a in v]
         if len(v) != ALTERNATIVAS:
             raise ValueError(f"esperado {ALTERNATIVAS} alternativas, veio {len(v)}")
+        # Remova rótulos apenas quando formam uma sequência completa, antes do sorteio.
+        rotulos = [re.match(r"^(?:\(([A-D])\)|([A-D])[).:\-])\s*", a, re.I) for a in v]
+        if all(rotulos) and "".join(m[1] or m[2] for m in rotulos).upper() == "ABCD":
+            v = [a[m.end():].strip() for a, m in zip(v, rotulos)]
         if any(not a for a in v):
             raise ValueError("alternativa vazia")
-        if len(set(v)) != ALTERNATIVAS:
+        if len({a.casefold() for a in v}) != ALTERNATIVAS:
             raise ValueError("alternativas repetidas")
         return v
 

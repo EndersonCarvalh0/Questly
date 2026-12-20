@@ -12,6 +12,7 @@ from streamlit.testing.v1 import AppTest
 
 from src.chunking import Chunk
 from src.geracao import Checagem
+from src.llm import LLMConexaoError
 from src.pipeline import Simulado
 from src.retrieval import Trecho
 from src.schema import Questao
@@ -33,6 +34,11 @@ QUESTAO = Questao(
 )
 
 
+def sessao_teste():
+    import streamlit as st
+    st.session_state.conta = os.getenv("QUESTLY_PERFIL", "teste")
+
+
 def _app() -> AppTest:
     return AppTest.from_file(RAIZ / "app.py")
 
@@ -48,11 +54,31 @@ def _job(id: int = 1, progresso: float = 0.0) -> dict:
     }
 
 
+def testar_recarga_da_interface() -> None:
+    import src
+    import src.interface as anterior
+
+    # Reproduz a remoção do submódulo pelo watcher com a referência antiga
+    # ainda no pacote. O segundo carregamento precisa buscar o código do disco.
+    at = _app().run(timeout=60)
+    assert not at.exception, at.exception
+    try:
+        sys.modules.pop("src.interface", None)
+        src.interface = SimpleNamespace()
+        at.run(timeout=60)
+        assert not at.exception, at.exception
+        assert callable(src.interface.quiz_no_chat)
+    finally:
+        sys.modules["src.interface"] = anterior
+        src.interface = anterior
+    print("[OK] recarga da interface em sessão já aberta")
+
+
 def testar_render_inicial() -> None:
     at = _app()
     at.run(timeout=60)
     assert not at.exception, at.exception
-    assert len(at.tabs) == 3
+    assert [t.label for t in at.tabs] == ["Estudar", "Progresso", "Como funcionou", "Fundamentos"]
     assert at.title
     print("[OK] app inicial renderizado")
 
@@ -87,7 +113,7 @@ def testar_render_chat_com_autores_e_fontes() -> None:
     )
     markdown = [item.value for item in at.markdown]
     assert any("Você" in texto for texto in markdown)
-    assert any("QuestIA" in texto for texto in markdown)
+    assert any("Questly" in texto for texto in markdown)
     assert any(exp.label == "Fontes consultadas" for exp in at.expander)
     print("[OK] chat renderiza autores, balões e fontes")
 
@@ -122,6 +148,33 @@ def testar_chat_composto_e_historico() -> None:
         assert historico[1]["content"] == pedido and "Cartões de teste" in historico[2]["content"]
         assert at.session_state["chat_messages"][-1]["content"] == "Nos cloroplastos."
     print("[OK] chat combina ações, identifica fontes e envia o pedido uma única vez")
+
+
+def testar_repetir_pedido_apos_trocar_modelo() -> None:
+    pdf = RAIZ / "eval" / "pdfs" / "Aula01_ConceitosBasicos.pdf"
+    at = _app().run(timeout=60)
+    at.file_uploader[0].set_value((pdf.name, pdf.read_bytes(), "application/pdf")).run(timeout=60)
+    at.session_state["chat_index"] = SimpleNamespace(chunks=[CHUNK])
+    at.session_state["chat_index_pdf_id"] = at.session_state["pdf_id"]
+    pedido = "Resuma o PDF."
+    with patch("src.agent.chat", side_effect=[
+        LLMConexaoError("Modelo indisponível (DEGRADED)."),
+        '{"acoes":[{"acao":"resumo"}]}', "Resumo recuperado.",
+    ]) as chat:
+        at.chat_input[0].set_value(pedido).run(timeout=60)
+        assert any("DEGRADED" in e.value for e in at.error)
+        seletor = at.selectbox(key="chat_modelo")
+        seletor.select_index(1 if seletor.index == 0 else 0).run(timeout=60)
+        assert chat.call_count == 1
+        modelo = at.selectbox(key="chat_modelo").value
+        at.button(key="chat_repetir").click().run(timeout=60)
+        assert not at.exception and not at.error
+        assert chat.call_args_list[1].kwargs["modelo"] == modelo
+        assert [m["content"] for m in at.session_state["chat_messages"]] == [
+            pedido, "Resumo recuperado.",
+        ]
+        assert sum(m["content"] == pedido for m in chat.call_args_list[1].args[0]) == 1
+    print("[OK] troca de modelo e nova tentativa sem duplicar a pergunta")
 
 
 def testar_finalizacao_via_fila() -> None:
@@ -167,7 +220,18 @@ def testar_finalizacao_via_fila() -> None:
     assert at.session_state["chat_index"] is sim.indice
     assert at.session_state["chat_index_pdf_id"] == pdf_id
     assert "Testes executados" in [s.value for s in at.subheader]
-    print("[OK] fila, fragmento e finalização")
+    next(b for b in at.button if b.label == "Corrigir").click().run(timeout=60)
+    assert not at.exception and not at.session_state["resultados"]
+    assert not at.radio[0].disabled and any("questão 1" in a.value for a in at.warning)
+    at.radio[0].set_value("B) Cloroplasto").run(timeout=60)
+    next(b for b in at.button if b.label == "Corrigir").click().run(timeout=60)
+    assert not at.exception, at.exception
+    assert at.session_state["resultados"][0]["acertos"] == 1
+    assert at.radio[0].disabled
+    next(b for b in at.button if b.label == "Conversa geral").click().run(timeout=60)
+    assert not at.exception and not at.session_state["questoes"]
+    assert len(at.session_state["resultados"]) == 1
+    print("[OK] fila, fragmento, correção e troca de material")
 
 
 def testar_botao_parar() -> None:
@@ -248,10 +312,13 @@ def testar_filtro_de_paginas_na_ui() -> None:
 
 
 @patch.dict(os.environ, {"QUESTLY_DB_ENABLED": "false"})
+@patch("src.acesso.exigir_login", new=sessao_teste)
 def main() -> None:
     testar_render_inicial()
+    testar_recarga_da_interface()
     testar_render_chat_com_autores_e_fontes()
     testar_chat_composto_e_historico()
+    testar_repetir_pedido_apos_trocar_modelo()
     testar_finalizacao_via_fila()
     testar_botao_parar()
     testar_toggle_catalogo()

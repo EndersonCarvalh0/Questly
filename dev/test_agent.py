@@ -174,13 +174,18 @@ def testar_validacao_antes_de_executar():
         [{"acao": "plano_estudo", "dias": 999}],
     ]:
         with patch("src.agent.executar_acao") as executar:
-            try:
-                executar_pedido([json.dumps({"acoes": acoes})])
-            except ValueError as erro:
-                assert "organizar" in str(erro)
-            else:
-                raise AssertionError(f"Planejamento indevido aceito: {acoes}")
+            invalido = json.dumps({"acoes": acoes})
+            resposta, chamadas, _ = executar_pedido([invalido, invalido])
+            assert len(chamadas) == 2 and resposta[0] == "esclarecimento"
+            assert "6 ações" not in resposta[1]
             executar.assert_not_called()
+
+    resposta, chamadas, _ = executar_pedido([
+        "sem JSON", '{"acoes":[{"acao":"resumo"},{"acao":"flashcards"}]}',
+        "Resumo recuperado", "Cartões recuperados",
+    ])
+    assert resposta[0] == "multiplas" and "Resumo recuperado" in resposta[1]
+    assert len(chamadas) == 4
 
 
 def plano_de_teste(dia, minutos):

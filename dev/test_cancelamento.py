@@ -23,7 +23,6 @@ QUESTAO = {
 
 
 def _instalar_chat(fake):
-    fake.ultimo_usage = {}
     original = geracao.chat
     geracao.chat = fake
     return original
@@ -99,6 +98,11 @@ def testar_cancelamento_em_questao_invalida_nao_retenta() -> None:
 
 
 def main() -> None:
+    from src.pipeline import gerar_simulado
+    evento = Event()
+    evento.set()
+    sim = gerar_simulado(b"nao abrir", 3, modelo="teste", cancelar=evento)
+    assert sim.cancelado and not sim.questoes
     testar_cancelado_antes_de_comecar()
     testar_cancelamento_apos_primeira_questao()
     testar_cancelamento_em_questao_invalida_nao_retenta()

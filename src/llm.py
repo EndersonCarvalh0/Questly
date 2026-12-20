@@ -4,9 +4,11 @@ import re
 import time
 import urllib.request
 from functools import lru_cache
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from dotenv import load_dotenv
-from openai import APIConnectionError, APITimeoutError, OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, BadRequestError, OpenAI
 
 from src.providers import obter_provedor
 
@@ -27,7 +29,7 @@ _EXCLUIR = (
 
 
 class LLMConexaoError(RuntimeError):
-    """Falha transitória ao alcançar o provedor de linguagem."""
+    """Falha transitória de conexão ou de disponibilidade do modelo."""
 
 
 @lru_cache(maxsize=16)
@@ -95,7 +97,7 @@ def _client_legado(provedor: str | None = None) -> OpenAI:
         raise RuntimeError(
             "Configure LLM_BASE_URL no arquivo .env."
         )
-    return _cliente_openai(base_url, api_key, 3, 120)
+    return _cliente_openai(base_url, api_key, 0, 45)
 
 
 def _client_do_provedor(provedor: str) -> OpenAI:
@@ -131,10 +133,7 @@ def get_modelo(provedor: str | None = None) -> str:
     if prov is None or prov == "nvidia":
         if usa_ollama_local(prov) and ollama_disponivel():
             return os.getenv("OLLAMA_MODEL", OLLAMA_MODEL)
-        modelo = os.getenv("LLM_MODEL")
-        if not modelo:
-            raise RuntimeError("LLM_MODEL não definido no .env")
-        return modelo
+        return os.getenv("LLM_MODEL", "").strip() or obter_provedor("nvidia").modelos[0].id
     p = obter_provedor(prov)
     override = os.getenv(p.env_modelo, "").strip()
     if override:
@@ -167,13 +166,11 @@ def _parametros_extras(modelo: str, provedor: str | None = None) -> dict:
         thinking = os.getenv("LLM_THINKING", "false").strip().lower() in {
             "1", "true", "yes", "on"
         }
-        if "nemotron-3-ultra" in modelo.lower():
-            extras["extra_body"] = {
-                "chat_template_kwargs": {"enable_thinking": thinking}
-            }
-            extras["max_tokens"] = int(os.getenv("LLM_MAX_TOKENS", "16384"))
-        elif os.getenv("LLM_MAX_TOKENS") and not usa_ollama_local(prov):
-            extras["max_tokens"] = int(os.getenv("LLM_MAX_TOKENS"))
+        if usa_ollama_local(prov):
+            return extras
+        if modelo.startswith(("qwen/qwen4-", "nvidia/nemotron-3.5-lightning", "nvidia/nemotron-3-ultra")):
+            extras["extra_body"] = {"chat_template_kwargs": {"enable_thinking": thinking}}
+        extras["max_tokens"] = int(os.getenv("LLM_MAX_TOKENS", "4096"))
         return extras
     if prov == "openrouter":
         if "reasoning" in modelo.lower() or "ultra" in modelo.lower():
@@ -186,22 +183,125 @@ def _parametros_extras(modelo: str, provedor: str | None = None) -> dict:
     return extras
 
 
-def chat(
+_execucao = ContextVar("execucao", default=None)
+_consumo = ContextVar("consumo", default=None)
+
+
+def ultimo_consumo():
+    """O chat e os simulados podem chamar o modelo ao mesmo tempo."""
+    return dict(_consumo.get() or {})
+
+
+@contextmanager
+def monitorar(registro, reserva=None):
+    token = _execucao.set((registro, reserva))
+    try:
+        yield
+    finally:
+        _execucao.reset(token)
+
+
+def _reserva_permitida(provedor, modelo, reserva):
+    if not reserva or reserva == modelo:
+        return False
+    if provedor == "nvidia" and not usa_ollama_local(provedor):
+        return reserva in {m.id for m in obter_provedor(provedor).modelos}
+    return provedor == "openrouter" and reserva.endswith(":free")
+
+
+def rejeitar_resposta(motivo: str):
+    """Registra a rejeição e troca o modelo na próxima tentativa já prevista."""
+    contexto = _execucao.get()
+    if not contexto:
+        return
+    registro, reserva = contexto
+    if not registro.get("chamadas"):
+        return
+    ultima = registro["chamadas"][-1]
+    if ultima["status"] != "ok":
+        return
+    ultima["status"] = motivo
+    if _reserva_permitida(ultima["provedor"], ultima["modelo"], reserva):
+        registro["alternativo"] = reserva
+
+
+def chat(mensagens, temperature=0.2, modelo=None, provedor=None):
+    contexto = _execucao.get()
+    if not contexto:
+        return _chamar(mensagens, temperature, modelo, provedor)
+    registro, reserva = contexto
+    principal = modelo or get_modelo(provedor)
+    opcoes = [registro.get("alternativo", principal)]
+    prov = _provedor_efetivo(provedor) or "nvidia"
+    if _reserva_permitida(prov, opcoes[0], reserva):
+        opcoes.append(reserva)
+    for i, escolhido in enumerate(opcoes):
+        inicio = time.perf_counter()
+        chamada = {"modelo": escolhido, "provedor": prov, "status": "falhou"}
+        registro.setdefault("chamadas", []).append(chamada)
+        try:
+            texto = _chamar(mensagens, temperature, escolhido, provedor)
+            chamada["status"] = "ok"
+            return texto
+        except LLMConexaoError:
+            if i + 1 == len(opcoes):
+                if i:
+                    raise LLMConexaoError(
+                        f"Os modelos {principal} e {escolhido} falharam no mesmo pedido. "
+                        "Teste os modelos nas preferências ou tente novamente em instantes."
+                    ) from None
+                raise
+            registro["alternativo"] = opcoes[i + 1]
+        finally:
+            chamada["segundos"] = round(time.perf_counter() - inicio, 2)
+
+
+def _chamar(
     mensagens: list[dict],
     temperature: float = 0.2,
     modelo: str | None = None,
     provedor: str | None = None,
 ) -> str:
-    chat.ultimo_usage = {}
+    _consumo.set(None)
     client = get_client(provedor)
     modelo_uso = modelo or get_modelo(provedor)
     try:
+        if _execucao.get() and _execucao.get()[1] and hasattr(client, "with_options"):
+            registro, _ = _execucao.get()
+            # O Qwen pode precisar de mais de 20 s para um lote de questões.
+            espera = 35 if modelo_uso.startswith("qwen/qwen4-") else 20
+            client = client.with_options(max_retries=0, timeout=40 if "alternativo" in registro else espera)
         resp = client.chat.completions.create(
             model=modelo_uso,
             messages=mensagens,
             temperature=temperature,
             **_parametros_extras(modelo_uso, provedor),
         )
+    except BadRequestError as e:
+        # O NIM também usa HTTP 400 quando a função está sem instâncias.
+        # Outros erros de requisição devem manter o tratamento original.
+        detalhe = e.body.get("detail") if isinstance(e.body, dict) else None
+        if provedor == "gemini" and "api_key_invalid" in str(e).lower():
+            raise RuntimeError("O Gemini recusou a chave. Confira GEMINI_API_KEY no .env.") from e
+        if "degraded function cannot be invoked" not in str(detalhe or e).lower():
+            raise
+        nome = obter_provedor(_provedor_efetivo(provedor) or "nvidia").nome
+        raise LLMConexaoError(
+            f"O modelo {modelo_uso} está indisponível no {nome} (DEGRADED). "
+            "Escolha outro modelo em Preferências do assistente e tente novamente "
+            "ou aguarde a recuperação do serviço."
+        ) from e
+    except APIStatusError as e:
+        if e.status_code in (404, 410) and _execucao.get() and _execucao.get()[1]:
+            raise LLMConexaoError(
+                f"Modelo {modelo_uso} não encontrado ou sem acesso ({e.status_code})."
+            ) from e
+        if e.status_code in (500, 502, 503, 504):
+            raise LLMConexaoError(
+                f"O serviço do modelo {modelo_uso} está indisponível ({e.status_code}). "
+                "Aguarde um pouco ou escolha outro modelo."
+            ) from e
+        raise
     except APITimeoutError as e:
         nome = obter_provedor(provedor or "nvidia").nome
         raise LLMConexaoError(
@@ -226,27 +326,24 @@ def chat(
             "Confira sua internet e tente novamente; "
             "se o problema continuar, o provedor pode estar instável."
         ) from e
-    usage = resp.usage
+    usage = getattr(resp, "usage", None)
     if usage:
-        chat.ultimo_usage = {
+        _consumo.set({
             "prompt_tokens": usage.prompt_tokens,
             "completion_tokens": usage.completion_tokens,
             "total_tokens": usage.total_tokens,
-        }
-    else:
-        chat.ultimo_usage = {}
-    escolha = resp.choices[0]
-    conteudo = escolha.message.content or ""
-    if not conteudo.strip():
-        motivo = getattr(escolha, "finish_reason", None) or "desconhecido"
-        raise RuntimeError(
-            "O modelo retornou conteúdo vazio "
-            f"(finish_reason={motivo}). Verifique o limite de tokens e tente novamente."
+        })
+    contexto = _execucao.get()
+    if contexto and usage:
+        contexto[0]["chamadas"][-1]["tokens"] = usage.total_tokens or 0
+    escolha = resp.choices[0] if resp.choices else None
+    conteudo = (escolha.message.content or "") if escolha and escolha.message else ""
+    if not conteudo.strip() or escolha.finish_reason == "length":
+        raise LLMConexaoError(
+            f"O modelo {modelo_uso} retornou uma resposta vazia ou incompleta. "
+            "Tente outro modelo ou reduza o tamanho do pedido."
         )
     return conteudo
-
-
-chat.ultimo_usage = {}
 
 
 def extrair_json(texto: str) -> dict:
@@ -257,3 +354,31 @@ def extrair_json(texto: str) -> dict:
     if inicio == -1 or fim == -1 or fim < inicio:
         raise ValueError("nenhum objeto JSON encontrado na resposta")
     return json.loads(texto[inicio : fim + 1])
+
+
+def testar_modelo(provedor: str, modelo: str) -> tuple[bool, str]:
+    """Testa a execução do modelo isoladamente com uma solicitação sintética."""
+    inicio = time.monotonic()
+    try:
+        cliente = get_client(provedor).with_options(max_retries=0, timeout=15)
+        parametros = _parametros_extras(modelo, provedor)
+        parametros["max_tokens"] = 256
+        resposta = cliente.chat.completions.create(
+            model=modelo, temperature=0, **parametros,
+            messages=[{"role": "user", "content": 'Retorne apenas o JSON {"acao":"resumo"}'}],
+        )
+        if resposta.choices and extrair_json(resposta.choices[0].message.content or "") == {"acao": "resumo"}:
+            return True, f"JSON válido em {time.monotonic() - inicio:.1f} s"
+        return False, "Resposta fora do formato esperado."
+    except APIStatusError as erro:
+        if "degraded" in str(erro).lower():
+            return False, "Indisponível no provedor (DEGRADED)."
+        if erro.status_code == 401 or "api_key_invalid" in str(erro).lower():
+            return False, f"Chave recusada. Confira {obter_provedor(provedor).env_key} no .env."
+        return False, f"Pedido recusado (HTTP {erro.status_code})."
+    except APIConnectionError:
+        return False, "Sem conexão ou tempo de resposta excedido."
+    except ValueError:
+        return False, "O modelo não retornou JSON válido."
+    except RuntimeError as erro:
+        return False, str(erro)

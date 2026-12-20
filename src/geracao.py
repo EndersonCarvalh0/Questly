@@ -3,13 +3,14 @@ import random
 import re
 from threading import Event
 
+from openai import OpenAIError
 from pydantic import ValidationError
 
 from src.chunking import Chunk
-from src.llm import LLMConexaoError, chat, extrair_json
+from src.llm import LLMConexaoError, chat, extrair_json, rejeitar_resposta, ultimo_consumo
 from src.prompts import montar_contexto, prompt_v1, prompt_v2
 from src.schema import Questao
-from src.validate import evidencia_no_contexto, pagina_da_evidencia
+from src.validate import evidencia_no_contexto, normalizar, pagina_da_evidencia
 
 PROMPTS = {"v1": prompt_v1, "v2": prompt_v2}
 
@@ -118,6 +119,7 @@ def _gerar_uma(
     provedor: str | None = None,
     trechos: list[Chunk] | None = None,
     checagens: list[tuple[str, str, str]] | None = None,
+    nivel: str = "",
 ) -> tuple[Questao | None, str]:
     def registrar(titulo: str, status: str, detalhe: str = "") -> None:
         if checagens is not None:
@@ -128,6 +130,8 @@ def _gerar_uma(
             registrar(titulo, "nao_executado")
 
     mensagens = PROMPTS[versao](contexto, evita)
+    if nivel:
+        mensagens[0]["content"] += f" Ajuste a dificuldade ao nível {nivel} do estudante."
     if feedback:
         mensagens.append(
             {
@@ -146,8 +150,8 @@ def _gerar_uma(
         bruto = chat(
             mensagens, temperature=temperatura, modelo=modelo, provedor=provedor
         )
-    except LLMConexaoError:
-        registrar(CHECAGEM_LLM, "falhou", "falha de conexão com o provedor")
+    except LLMConexaoError as erro:
+        registrar(CHECAGEM_LLM, "falhou", str(erro))
         pular(
             CHECAGEM_JSON,
             CHECAGEM_ESTRUTURA,
@@ -172,7 +176,7 @@ def _gerar_uma(
             CHECAGEM_EVIDENCIA,
             CHECAGEM_PAGINA,
         )
-        return None, f"erro na API: {type(e).__name__}: {e}"
+        return None, f"erro na API ({type(e).__name__})"
     registrar(CHECAGEM_LLM, "ok")
     try:
         dados = extrair_json(bruto)
@@ -187,6 +191,10 @@ def _gerar_uma(
         registrar(CHECAGEM_ESTRUTURA, "falhou", "campos ou alternativas inválidas")
         pular(CHECAGEM_EVIDENCIA, CHECAGEM_PAGINA)
         return None, f"JSON inválido: {e}"
+    if any(normalizar(anterior) == normalizar(questao.enunciado) for anterior in (evita or [])):
+        registrar(CHECAGEM_ESTRUTURA, "falhou", "enunciado repetido")
+        pular(CHECAGEM_EVIDENCIA, CHECAGEM_PAGINA)
+        return None, "enunciado repetido, avalie outro aspecto do material"
     if _REFERENCIA_ORIGEM.search(questao.enunciado):
         registrar(
             CHECAGEM_ESTRUTURA,
@@ -220,6 +228,86 @@ def _gerar_uma(
     return questao, "ok"
 
 
+def _reposicionar(questao: Questao, posicao: int) -> Questao:
+    alternativas = questao.alternativas.copy()
+    resposta = alternativas.pop(questao.correta)
+    random.shuffle(alternativas)
+    alternativas.insert(posicao, resposta)
+    return questao.model_copy(update={"alternativas": alternativas, "correta": posicao})
+
+
+def gerar_questoes_livres(tema, n, *, modelo, provedor, nivel="") -> Resultado:
+    """Sem PDF, gera a base e os exercícios juntos, reaproveitando itens válidos."""
+    resultado = Resultado()
+    posicoes = list(range(4)) * ((n + 3) // 4)
+    random.shuffle(posicoes)
+    sistema = (
+        "Crie exercícios em português brasileiro. Responda somente com um objeto JSON "
+        'no formato {"base":"texto didático curto","questoes":[{"enunciado":"...",'
+        '"alternativas":["...","...","...","..."],"correta":0,"justificativa":"...",'
+        '"evidencia":"..."}]}. Escreva na base uma frase factual por conceito. '
+        "Copie uma frase literal da base em cada evidencia. Varie os conceitos. "
+        "Prefira situações de aplicação com uma pergunta objetiva. Varie a formulação. "
+        "Não use letras ou números para rotular as alternativas. Não revele a letra na justificativa. "
+        "Use quatro alternativas plausíveis e "
+        "distintas, uma só correta. O índice correta começa em 0. Justifique em uma frase. "
+        "Não cite arquivos ou páginas."
+    )
+    if nivel:
+        sistema += f" Dificuldade de nível {nivel}."
+    vistos = set()
+    # Um candidato extra permite descartar itens inválidos sem outra chamada.
+    tentativas = (n + 4) // 5 + 1
+    for tentativa in range(tentativas):
+        faltam = min(5, n - len(resultado.questoes))
+        if not faltam:
+            break
+        candidatos = faltam + int(faltam > 1 or tentativa > 0)
+        pedido = f"Crie {candidatos} questões sobre {tema}." if candidatos > 1 else f"Crie uma questão sobre {tema}."
+        if resultado.questoes:
+            pedido += "\nNão repita as perguntas já usadas:\n" + "\n".join(
+                q.enunciado for q in resultado.questoes)
+        if tentativa:
+            pedido += "\nConfira o JSON e copie as evidências exatamente da base."
+        try:
+            texto = chat([{"role": "system", "content": sistema}, {"role": "user", "content": pedido}],
+                         temperature=0.2, modelo=modelo, provedor=provedor)
+            dados = extrair_json(texto)
+        except (RuntimeError, OpenAIError) as erro:
+            if not resultado.questoes:
+                raise
+            resultado.erro = str(erro) if isinstance(erro, LLMConexaoError) else "O provedor interrompeu a geração."
+            break
+        except ValueError:
+            if tentativa + 1 < tentativas:
+                rejeitar_resposta("JSON inválido")
+            continue
+        base, itens = dados.get("base"), dados.get("questoes")
+        if not isinstance(base, str) or not isinstance(itens, list):
+            itens = []
+        antes = len(resultado.questoes)
+        for item in itens:
+            if not isinstance(item, dict):
+                continue
+            try:
+                q = Questao.model_validate({**item, "pagina": 1})
+            except ValidationError:
+                continue
+            chave = normalizar(q.enunciado)
+            if (chave in vistos or _REFERENCIA_ORIGEM.search(q.enunciado)
+                    or not evidencia_no_contexto(q, base)):
+                continue
+            vistos.add(chave)
+            resultado.questoes.append(_reposicionar(q, posicoes[len(resultado.questoes)]))
+            if len(resultado.questoes) == n:
+                break
+        if len(resultado.questoes) - antes < faltam and tentativa + 1 < tentativas:
+            rejeitar_resposta("lote incompleto")
+    if not resultado.erro:
+        resultado.descartadas = n - len(resultado.questoes)
+    return resultado
+
+
 def gerar_questoes(
     trechos: list[Chunk],
     n: int,
@@ -230,6 +318,7 @@ def gerar_questoes(
     progresso=None,
     provedor: str | None = None,
     cancelar: Event | None = None,
+    nivel: str = "",
 ) -> Resultado:
     contexto = montar_contexto(trechos)
     res = Resultado()
@@ -261,36 +350,32 @@ def gerar_questoes(
                     provedor,
                     trechos,
                     checagens_tentativa,
+                    nivel,
                 )
-            except LLMConexaoError as erro:
+            except RuntimeError as erro:
                 res.erro = str(erro)
                 for titulo, status, detalhe in checagens_tentativa:
                     res.checagens.append(
                         Checagem(i + 1, t + 1, titulo, status, detalhe)
                     )
-                res.logs.append(f"Q{i+1} tentativa {t+1}: conexão interrompida")
+                res.logs.append(f"Q{i+1} tentativa {t+1}: {erro}")
                 break
             for titulo, status, detalhe in checagens_tentativa:
                 res.checagens.append(
                     Checagem(i + 1, t + 1, titulo, status, detalhe)
                 )
-            if t == 0:
-                res.usages.append(dict(chat.ultimo_usage))
+            if consumo := ultimo_consumo():
+                res.usages.append(consumo)
             res.logs.append(f"Q{i+1} tentativa {t+1}: {motivo}")
             if questao:
                 break
             if cancelar and cancelar.is_set():
                 break
+            if t + 1 < tentativas:
+                rejeitar_resposta("questão inválida")
             feedback = motivo
         if questao:
-            posicao_correta = posicoes_corretas[i]
-            alternativas = questao.alternativas.copy()
-            resposta_correta = alternativas.pop(questao.correta)
-            random.shuffle(alternativas)
-            alternativas.insert(posicao_correta, resposta_correta)
-            questao = questao.model_copy(
-                update={"alternativas": alternativas, "correta": posicao_correta}
-            )
+            questao = _reposicionar(questao, posicoes_corretas[i])
             res.questoes.append(questao)
             evita.append(questao.enunciado)
         elif not res.erro:

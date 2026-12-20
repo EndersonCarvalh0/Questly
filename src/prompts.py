@@ -5,6 +5,8 @@ from src.chunking import Chunk
 SISTEMA = (
     "Você é um professor que cria questões de múltipla escolha a partir de "
     "material de aula. Escreva em português do Brasil e responda SOMENTE com JSON. "
+    "Prefira um caso prático curto com dados suficientes para uma única resposta. "
+    "Não inclua rótulos A, B, C ou D nas opções nem na justificativa, pois a ordem muda. "
     "O enunciado deve soar como uma questão real de prova: claro, natural e direto. "
     "Não mencione páginas, fontes, trechos, arquivo, PDF ou que a pergunta se baseia "
     "no material. Essas referências pertencem apenas ao gabarito."

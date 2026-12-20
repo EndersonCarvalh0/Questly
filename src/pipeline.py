@@ -66,13 +66,22 @@ def gerar_simulado(
     cancelar: Event | None = None,
     indice_precalculado: Indice | None = None,
     avisos_precalculados: list[str] | None = None,
+    nivel: str = "",
 ) -> Simulado:
     """Executa o fluxo completo: PDF -> chunks -> embeddings -> RAG -> questões."""
     inicio = time.perf_counter()
     modelo_uso = modelo or get_modelo(provedor)
 
+    def interrompido():
+        return Simulado(modelo=modelo_uso, provedor=provedor, cancelado=True,
+                        duracao=time.perf_counter() - inicio)
+
+    if cancelar and cancelar.is_set():
+        return interrompido()
     _avisar(etapa, "Lendo o PDF...")
     paginas = extrair_paginas(fonte)
+    if cancelar and cancelar.is_set():
+        return interrompido()
     validar_texto(paginas)
     _avisar(etapa, f"{len(paginas)} páginas lidas")
 
@@ -95,6 +104,8 @@ def gerar_simulado(
     else:
         _avisar(etapa, "Gerando embeddings e recuperando trechos...")
         model = get_model(MODELO_PADRAO)
+        if cancelar and cancelar.is_set():
+            return interrompido()
         chunks, avisos = chunk_por_paginas(paginas, max_tokens, sobreposicao)
         if not chunks:
             raise ValueError("Nenhum texto aproveitavel foi extraido do PDF.")
@@ -105,8 +116,12 @@ def gerar_simulado(
             if not chunks:
                 raise ValueError(f"Nenhum texto aproveitavel nas paginas {primeiro}-{ultimo}.")
 
+        if cancelar and cancelar.is_set():
+            return interrompido()
         indice = Indice(model, chunks)
 
+    if cancelar and cancelar.is_set():
+        return interrompido()
     if tema.strip():
         trechos = indice.buscar(tema, top_k=min(top_k, len(chunks)))
     else:
@@ -130,6 +145,7 @@ def gerar_simulado(
         progresso=progresso,
         provedor=provedor,
         cancelar=cancelar,
+        nivel=nivel,
     )
 
     return Simulado(
