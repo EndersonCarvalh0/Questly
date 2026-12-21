@@ -132,6 +132,7 @@ Variáveis opcionais:
 | `GROQ_API_KEY` / `GROQ_MODEL` | Configuração do Groq |
 | `GEMINI_API_KEY` / `GEMINI_MODEL` | Configuração do Gemini |
 
+Para usar o OpenCode Go, preencha `OPENCODE_API_KEY` no `.env` com uma chave da OpenCode Console, escolha **OpenCode Go** em **Preferências do assistente** e clique em **Carregar catálogo completo** para selecionar um modelo habilitado na sua conta. A aplicação envia o cabeçalho de sessão exigido pelo Go. O serviço é voltado principalmente a agentes de programação; confira se o uso pelo QuestIA se enquadra nos termos da conta. Os modelos compartilham os limites de uso Go.
 ## Memória com MariaDB 11.8
 
 Para configurar o banco local pela primeira vez, instale as dependências do projeto, abra o Docker Desktop e execute na raiz do repositório.
