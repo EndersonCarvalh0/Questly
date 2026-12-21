@@ -37,6 +37,19 @@ PROVEDORES: dict[str, Provedor] = {
         melhor_para="conversa, planejamento e geração de exercícios",
         limite="rate limit por conta; catálogo nem sempre liberado",
     ),
+    "opencode_go": Provedor(
+        id="opencode_go",
+        nome="OpenCode Go",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        env_key="OPENCODE_API_KEY",
+        env_modelo="OPENCODE_MODEL",
+        modelos=(
+            Modelo("kimi-k3", "Kimi K3", "modelo inicial sugerido; confirme no catálogo da conta"),
+        ),
+        melhor_para="modelos de programação pelo gateway OpenCode Go",
+        limite="limites compartilhados entre os modelos do plano Go",
+        experimental=True,
+    ),
     "ollama": Provedor(
         id="ollama",
         nome="Ollama (local)",
@@ -117,7 +130,7 @@ PROVEDORES: dict[str, Provedor] = {
     ),
 }
 
-ORDEM = ("nvidia", "ollama", "openrouter", "groq", "gemini")
+ORDEM = ("nvidia", "opencode_go", "ollama", "openrouter", "groq", "gemini")
 
 
 def obter_provedor(provedor: str) -> Provedor:

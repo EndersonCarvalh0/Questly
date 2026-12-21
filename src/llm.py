@@ -151,9 +151,17 @@ def listar_modelos_texto(provedor: str | None = None) -> list[str]:
         return [i for i in ids if not any(e in i for e in _EXCLUIR)]
     p = obter_provedor(prov)
     try:
-        ids = sorted(m.id for m in get_client(p.id).models.list())
+        cliente = get_client(p.id)
+        if p.id == "opencode_go":
+            chave = os.getenv(p.env_key, "").strip()
+            cliente = _cliente_openai(
+                "https://opencode.ai/inference/go/v1", chave, 0, 30
+            )
+        ids = sorted(m.id for m in cliente.models.list())
     except Exception:
         return [m.id for m in p.modelos]
+    if p.id == "opencode_go":
+        return ids
     if p.somente_gratis:
         return [i for i in ids if i.endswith(":free")]
     return [i for i in ids if not any(e in i for e in _EXCLUIR)]
@@ -185,6 +193,17 @@ def _parametros_extras(modelo: str, provedor: str | None = None) -> dict:
 
 _execucao = ContextVar("execucao", default=None)
 _consumo = ContextVar("consumo", default=None)
+_sessao_opencode = ContextVar("sessao_opencode", default=None)
+
+
+@contextmanager
+def sessao_opencode(session_id: str):
+    """Mantém o mesmo identificador nas chamadas OpenCode Go de um turno."""
+    token = _sessao_opencode.set(session_id)
+    try:
+        yield
+    finally:
+        _sessao_opencode.reset(token)
 
 
 def ultimo_consumo():
@@ -271,11 +290,23 @@ def _chamar(
             # O Qwen pode precisar de mais de 20 s para um lote de questões.
             espera = 35 if modelo_uso.startswith("qwen/qwen4-") else 20
             client = client.with_options(max_retries=0, timeout=40 if "alternativo" in registro else espera)
+        parametros = _parametros_extras(modelo_uso, provedor)
+        if _provedor_efetivo(provedor) == "opencode_go":
+            sessao = _sessao_opencode.get()
+            if not sessao:
+                raise RuntimeError(
+                    "OpenCode Go precisa de um identificador estável por conversa. "
+                    "Reinicie a conversa e tente novamente."
+                )
+            parametros["extra_headers"] = {
+                "x-opencode-session": sessao,
+                "User-Agent": "QuestIA/1.0",
+            }
         resp = client.chat.completions.create(
             model=modelo_uso,
             messages=mensagens,
             temperature=temperature,
-            **_parametros_extras(modelo_uso, provedor),
+            **parametros,
         )
     except BadRequestError as e:
         # O NIM também usa HTTP 400 quando a função está sem instâncias.
@@ -363,6 +394,11 @@ def testar_modelo(provedor: str, modelo: str) -> tuple[bool, str]:
         cliente = get_client(provedor).with_options(max_retries=0, timeout=15)
         parametros = _parametros_extras(modelo, provedor)
         parametros["max_tokens"] = 256
+        if provedor == "opencode_go":
+            parametros["extra_headers"] = {
+                "x-opencode-session": "ses_questia_model_check",
+                "User-Agent": "QuestIA/1.0",
+            }
         resposta = cliente.chat.completions.create(
             model=modelo, temperature=0, **parametros,
             messages=[{"role": "user", "content": 'Retorne apenas o JSON {"acao":"resumo"}'}],

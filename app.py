@@ -4,6 +4,7 @@ import os
 import queue
 import threading
 import time
+from uuid import uuid4
 
 import streamlit as st
 from openai import APIStatusError
@@ -23,6 +24,7 @@ from src.ingest import contar_paginas, extrair_paginas, validar_texto
 from src.memory import GERAL, MAX_MESSAGES, Memoria, adicionar_mensagem, limpar_memoria
 from src.llm import (
     monitorar,
+    sessao_opencode,
     testar_modelo,
     get_client,
     get_modelo,
@@ -103,6 +105,7 @@ def init_state():
         "chat_index": None,
         "chat_index_pdf_id": None,
         "chat_messages": [],
+        "chat_session_id": "ses_" + uuid4().hex,
         "chat_estilo": "simples",
         "chat_banco_id": None,
         "chat_banco_erro": None,
@@ -192,6 +195,8 @@ def _preparar_pdf(arquivo) -> tuple[int, str | None]:
         except Exception:
             e.pdf_erro = "Não consegui ler o PDF. Verifique se o arquivo está protegido ou danificado."
     e.chat_messages = e.conversas_locais.get(e.pdf_sha256, [])
+    # Um identificador novo por conversa/contexto e estável durante os turnos.
+    e.chat_session_id = "ses_" + uuid4().hex
     return e.pdf_total_paginas, e.pdf_erro
 
 
@@ -445,7 +450,10 @@ def _worker_geracao(
     cancelar = job["cancelar"]
     inicio = time.perf_counter()
     try:
-        with monitorar(job.setdefault("consumo", {}), job.get("reserva")):
+        with (
+            sessao_opencode(job.get("session_id", "ses_questia_simulado")),
+            monitorar(job.setdefault("consumo", {}), job.get("reserva")),
+        ):
             sim = gerar_simulado(
                 arquivo_bytes,
                 n,
@@ -568,6 +576,7 @@ def aba_simulado(arquivo, total_paginas, erro_pdf):
         job = {
             "nivel": nivel,
             "reserva": st.session_state.get("reserva"),
+            "session_id": st.session_state.chat_session_id,
             "id": time.time_ns(),
             "pdf_id": st.session_state.pdf_id,
             "fila": queue.Queue(),
@@ -1026,6 +1035,11 @@ def aba_assistente():
         st.caption(PROVEDORES[provedor].limite)
         if PROVEDORES[provedor].experimental:
             st.caption("Provedor experimental; disponibilidade e limites variam por conta.")
+        if provedor == "opencode_go":
+            st.caption(
+                "O OpenCode Go é voltado principalmente a agentes de programação. "
+                "Confirme que o uso pelo QuestIA é compatível com os termos da sua conta."
+            )
         if provedor == "ollama" and not ollama_disponivel():
             st.caption("Ollama não detectado. Instale-o ou escolha outro provedor.")
 
@@ -1205,7 +1219,11 @@ def aba_assistente():
         recursos = {}
         try:
             arquivo_nome = st.session_state.pdf_assinatura[0][:255] if com_pdf else "Conversa geral"
-            with st.spinner("Preparando resposta..."), monitorar(recursos, reserva):
+            with (
+                st.spinner("Preparando resposta..."),
+                sessao_opencode(st.session_state.chat_session_id),
+                monitorar(recursos, reserva),
+            ):
                 indice = _indice_do_pdf if com_pdf else None
                 acao, resposta, fontes = processar_mensagem(
                     pedido,
