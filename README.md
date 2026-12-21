@@ -6,6 +6,12 @@ Gerador e avaliador de questões de múltipla escolha a partir de um PDF de aula
 
 O foco é a rastreabilidade: cada questão deve estar sustentada por um trecho real do material e indicar a página correta. A documentação completa está em `docs/PROJETO.md`.
 
+## Fluxograma do Questly
+
+[Apresentação em PDF](docs/fluxograma/Questly.pdf) · [Arquivo editável no draw.io](docs/fluxograma/Questly.drawio) · [Detalhes da geração e validação de questões](docs/fluxograma/02-validacao-de-questoes.png)
+
+![Fluxo do Questly desde o acesso até a revisão, com os caminhos do chat e do simulado](docs/fluxograma/01-fluxo-de-estudo.png)
+
 ## O que o app faz
 
 1. Recebe um PDF com texto selecionável.
